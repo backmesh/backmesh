@@ -52,6 +52,8 @@ function starts(
       waiting.delete(job.runnerName);
       started.push({ route, job, startedAt });
     },
+    // The `p` rank of a boot is p × 100 s: 25, 50, 75 and 90 s.
+    boot: (_, p) => p * 100_000,
     log: (entry) => logs.push(entry),
     now: () => now,
   });
@@ -60,7 +62,8 @@ function starts(
     for (; now <= to; now += 1_000) await watch.poll();
     now = to;
   };
-  return { watch, reads, started, logs, waiting, until };
+  const at = (t: number) => (now = t);
+  return { watch, reads, started, logs, waiting, until, at };
 }
 
 describe('Starts', () => {
@@ -92,7 +95,7 @@ describe('Starts', () => {
     ]);
   });
 
-  it("reads a run's jobs together on the schedule, conditional on the last ETag, and stops after the last slot", async () => {
+  it("reads a run's jobs together after JobAssigned and around each submit's boot, conditional on the last ETag, for 30 minutes", async () => {
     const s = starts((_, etag) =>
       etag === '"1"' ? { etag, jobs: undefined, rate: RATE } : [queued('a')],
     );
@@ -100,23 +103,55 @@ describe('Starts', () => {
     // A second job of the run a second later shares the reads.
     await s.until(1_000);
     s.watch.observe(ROUTE, assignedJob({ jobId: 'b', jobDisplayName: 'a2' }));
+    // Its runner's submit, and another route's.
+    s.watch.submitted(ROUTE);
+    s.watch.submitted({ ...ROUTE, code: 'b8', label: 'other' });
     await s.until(200_000);
     // b isn't listed: it's left to JobStarted after the first read.
-    expect(s.reads.map((r) => r.at / 1000)).toEqual(AFTER_S);
+    expect(s.reads.map((r) => r.at / 1000)).toEqual([
+      ...AFTER_S,
+      26,
+      51,
+      76,
+      91,
+      101,
+      111,
+      131,
+    ]);
     expect(s.reads.slice(1).every((r) => r.etag === '"1"')).toBe(true);
+    expect(s.logs).toEqual([]);
+    await s.until(30 * 60_000 + 1_000);
     expect(s.logs).toMatchObject([{ reads: 10, unchanged: 9, fromList: 0 }]);
+    // A submit after the watch reads nothing.
+    s.watch.submitted(ROUTE);
+    await s.until(40 * 60_000);
+    expect(s.reads).toHaveLength(10);
+  });
+
+  it("reads every watched run of a route around a submit's boot, from its job's JobAssigned on", async () => {
+    const s = starts(() => [queued()]);
+    s.watch.submitted(ROUTE);
+    await s.until(30_000);
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 1 }));
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 2 }));
+    await s.until(52_000);
+    // The submit's 25 s read was before the JobAssigned; its 50 s one isn't.
+    expect(s.reads.map((r) => r.at / 1000)).toEqual([
+      33, 33, 38, 38, 45, 45, 50, 50,
+    ]);
   });
 
   it('starts a job whose runner the list names only on a later read', async () => {
     let listed = [queued()];
     const s = starts(() => listed);
     s.watch.observe(ROUTE, assignedJob());
+    s.watch.submitted(ROUTE);
     await s.until(30_000);
     expect(s.started).toEqual([]);
-    listed = [rest({ startedAt: 33_000 })];
-    await s.until(38_000);
-    expect(s.started).toMatchObject([{ startedAt: 33_000 }]);
-    expect(s.reads.map((r) => r.at / 1000)).toEqual([3, 8, 15, 22, 30, 38]);
+    listed = [rest({ startedAt: 47_000 })];
+    await s.until(50_000);
+    expect(s.started).toMatchObject([{ startedAt: 47_000 }]);
+    expect(s.reads.map((r) => r.at / 1000)).toEqual([3, 8, 15, 25, 50]);
   });
 
   it('leaves to JobStarted a job heard started first, a shared name, another attempt, label or runner, or a job missing run fields', async () => {
@@ -170,6 +205,7 @@ describe('Starts', () => {
     const s = starts(() => answer());
     for (let run = 1; run <= 8; run++)
       s.watch.observe(ROUTE, assignedJob({ workflowRunId: run }));
+    s.watch.submitted(ROUTE);
     await s.until(3_000);
     expect(s.reads).toHaveLength(5);
     // The next second's token reads one more.
@@ -208,7 +244,7 @@ describe('Starts', () => {
     expect(s.reads.length).toBeGreaterThan(refused);
   });
 
-  it("holds its reads on a 429 through the listener's retrying octokit, and leaves to JobStarted jobs whose schedule passed meanwhile", async () => {
+  it("holds its reads on a 429 through the listener's retrying octokit", async () => {
     const { fetch, calls } = fakeGitHub({
       'GET https://api.github.com/repos/acme/app/actions/runs/7/jobs': json(
         429,
@@ -223,18 +259,24 @@ describe('Starts', () => {
       jobs: runJobs(octokit, fetch),
       waiting: () => true,
       started: () => {},
+      boot: () => 60_000,
       log: (entry) => logs.push(entry),
       now: () => now,
     });
     watch.observe(ROUTE, assignedJob());
-    for (; now <= 200_000; now += 1_000) await watch.poll();
+    // Its reads at 60 s and after are held.
+    watch.submitted(ROUTE);
+    for (; now <= 120_000; now += 1_000) await watch.poll();
     expect(calls).toHaveLength(1);
+    for (; now <= 31 * 60_000; now += 10_000) await watch.poll();
+    expect(calls).toHaveLength(2);
     expect(logs).toEqual([
+      { msg: 'job start reads paused', seconds: 120 },
       { msg: 'job start reads paused', seconds: 120 },
       {
         msg: 'job start reads',
         run: 'acme/app/7',
-        reads: 1,
+        reads: 2,
         unchanged: 0,
         fromList: 0,
       },

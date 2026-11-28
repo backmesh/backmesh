@@ -349,6 +349,8 @@ describe('CacheTokens', () => {
         ms: 30_000,
         source: 'JobStarted',
         heard: null,
+        mintMs: 0,
+        shared: false,
       },
     ]);
   });
@@ -370,6 +372,8 @@ describe('CacheTokens', () => {
         ms: 0,
         source: 'jobs list',
         heard: 2_000,
+        mintMs: 0,
+        shared: false,
       },
     ]);
     expect(t.cache.waiting('bmabc12-a4-00000009')).toBe(false);
@@ -381,6 +385,36 @@ describe('CacheTokens', () => {
       runner: name,
       started: 'other',
     });
+  });
+
+  it("shares a mint among a run's runners in one region for 2 minutes, renewed on the mint's schedule", async () => {
+    const t = tokens();
+    const names = [1, 2, 3].map((i) => `bmabc12-a4-0000000${i}`);
+    for (const n of names) await t.cache.prepare(n);
+    const listed = new Set(names);
+    await t.cache.tick(listed);
+    t.cache.started(route, started(names[0]!));
+    await t.settle();
+    t.clock.set(60_000);
+    t.cache.started(route, started(names[1]!));
+    await t.settle();
+    expect(t.mints).toHaveLength(1);
+    expect(t.secrets.get(`_bm-cache-${names[1]}`)!.file).toMatchObject({
+      state: 'ready',
+      expiresAt: 900_000,
+    });
+    t.clock.set(2 * 60_000 + 1);
+    t.cache.started(route, started(names[2]!));
+    await t.settle();
+    expect(t.mints).toHaveLength(2);
+    expect(
+      t.logs.filter((e) => e.msg === 'cache token ready').map((e) => e.shared),
+    ).toEqual([false, true, false]);
+    // The first two renew 10 minutes after their mint.
+    t.clock.set(10 * 60_000);
+    await t.cache.tick(listed);
+    await t.settle();
+    expect(t.mints).toHaveLength(3);
   });
 
   it("reads a run's facts once for its burst's runners, and again after a failed read", async () => {
@@ -409,7 +443,8 @@ describe('CacheTokens', () => {
     cache.started(route, started(names[2]!));
     await new Promise((r) => setTimeout(r, 10));
     expect(reads).toEqual([99, 99]);
-    expect(fake.mints).toHaveLength(2);
+    // The two that read it share one mint.
+    expect(fake.mints).toHaveLength(1);
   });
 
   it('keeps a Secret deleted when its Job ends during a mint', async () => {
