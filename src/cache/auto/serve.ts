@@ -361,8 +361,9 @@ export async function serve(
             stats.dropped++;
             warn(`${kind} upload failed`, key, error);
           } finally {
-            await rm(file, { force: true });
+            // Reads go to the store before the file goes.
             done?.(ok);
+            await rm(file, { force: true });
             void note(kind, stats);
           }
         });
