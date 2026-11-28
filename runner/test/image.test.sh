@@ -171,4 +171,26 @@ done
 echo 'first-use index: passed'
 EOF
 
+# cargo's rustc-wrapper: rustc itself while the automatic caches' server
+# isn't serving; through sccache once it is, before the job's cache token,
+# whose writes the server keeps and whose reads miss; and rustc itself again
+# with BACKMESH_AUTO_CACHE_SCCACHE=false.
+# shellcheck disable=SC2016 # in the image
+docker run --rm -i --entrypoint sh "$image" \
+  -c 'cat >/tmp/step.sh && exec bash --noprofile --norc -e -o pipefail /tmp/step.sh' <<'EOF' || fail "the rustc wrapper and sccache"
+export BACKMESH_AUTO_STATE=/tmp/auto
+mkdir -p "$BACKMESH_AUTO_STATE" && cd /tmp && cargo new -q probe && cd probe
+sccache=/usr/local/libexec/backmesh/sccache
+requests() { "$sccache" --show-stats --stats-format=json 2>/dev/null | jq '.stats.compile_requests // 0'; }
+cargo build -q && ! pgrep -x sccache >/dev/null
+echo '{"v":1,"state":"pending"}' >/tmp/token
+node /usr/local/lib/backmesh/auto-cache.mjs serve /tmp/token "$BACKMESH_AUTO_STATE" & server=$!
+for _ in $(seq 50); do [[ -f $BACKMESH_AUTO_STATE/serving ]] && break; sleep 0.1; done
+cargo clean -q && cargo build -q && (($(requests) > 0))
+before=$(requests)
+cargo clean -q && BACKMESH_AUTO_CACHE_SCCACHE=false cargo build -q && (($(requests) == before))
+kill -TERM "$server" && wait "$server"
+echo 'rustc wrapper: passed'
+EOF
+
 "$here/../parity/gaps.sh" "$image"

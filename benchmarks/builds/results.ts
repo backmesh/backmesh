@@ -33,8 +33,8 @@ export interface Job {
   // build's CACHED steps.
   hits?: Record<string, string>;
   dockerCached?: number;
-  // bench-sccache.yml's `/sccache` arm: sccache's counts, and the proxy's
-  // (experiments/sccache).
+  // bench-sccache.yml's `/sccache` arm: sccache's counts, and, before the
+  // automatic cache, the spike's proxy's (experiments/sccache).
   sccache?: Record<string, number>;
   proxy?: Record<string, unknown>;
   // bench-docker.yml's jobs (experiments/docker-cache): the setup's time and

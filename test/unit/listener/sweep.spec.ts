@@ -140,6 +140,41 @@ describe('planSweep', () => {
       planSweep(objects, NOW).filter((k) => k.endsWith('manifest.json')),
     ).toEqual([`${REF}e/npm/v1/1-old/manifest.json`]);
   });
+
+  it("ages each ref's sccache objects by its newest, and counts them in the cap", () => {
+    const obj = (ref: string, path: string, at: number, size = 30) => ({
+      key: `${ref}sccache/${path}`,
+      size,
+      modified: at,
+    });
+    const quiet = [
+      obj(REF, 'a/1', NOW - 20 * DAY),
+      obj(REF, 'a/2', NOW - 8 * DAY),
+    ];
+    const busy = [
+      obj(OTHER, 'a/1', NOW - 30 * DAY),
+      obj(OTHER, 'a/2', NOW - 2 * DAY),
+    ];
+    // A ref idle for 7 days goes whole; one written since keeps even its
+    // oldest objects.
+    expect(planSweep([...quiet, ...busy], NOW).sort()).toEqual(
+      quiet.map((o) => o.key).sort(),
+    );
+    // Past the cap, another ref's go before the default branch's, then the
+    // user's entries.
+    const pr = OTHER.replace('b'.repeat(32), 'c'.repeat(32));
+    const objects = [
+      ...busy,
+      obj(pr, 'a/1', NOW - 3 * DAY),
+      ...entry(OTHER, 'user-1', NOW - 5 * DAY, 30),
+    ];
+    expect(planSweep(objects, NOW, 130, new Set([OTHER]))).toEqual([
+      `${pr}sccache/a/1`,
+    ]);
+    expect(planSweep(objects, NOW, 70, new Set([OTHER])).sort()).toEqual(
+      [`${pr}sccache/a/1`, ...busy.map((o) => o.key)].sort(),
+    );
+  });
 });
 
 describe('sweepBuckets', () => {
@@ -205,6 +240,48 @@ describe('sweepBuckets', () => {
       'cache sweep failed',
       'cache swept',
     ]);
+  });
+
+  it('deletes every manifest before any other object, many at a time', async () => {
+    const objects = Array.from({ length: 20 }, (_, i) =>
+      entry(REF, `old-${i}`, NOW - 8 * DAY),
+    ).flat();
+    const order: string[] = [];
+    let open = 0;
+    let most = 0;
+    const api = {
+      listBucketObjects: async () => ({
+        entries: objects.map((o) => ({
+          kind: 'object' as const,
+          key: o.key,
+          sizeBytes: o.size,
+          lastModifiedAt: o.modified,
+        })),
+        nextCursor: null,
+      }),
+      deleteBucketObject: async ({
+        query,
+      }: {
+        query: { remotePath: string };
+      }) => {
+        most = Math.max(most, ++open);
+        await new Promise((ok) => setTimeout(ok, 1));
+        open--;
+        order.push(query.remotePath);
+      },
+    };
+    await sweepBuckets(
+      api as unknown as Parameters<typeof sweepBuckets>[0],
+      [{ credentialName: 'c', bucket: 'b', region: 'r' }],
+      () => undefined,
+      10e9,
+      NOW,
+    );
+    expect(order).toHaveLength(60);
+    expect(order.slice(0, 20).every((k) => k.endsWith('manifest.json'))).toBe(
+      true,
+    );
+    expect(most).toBeGreaterThan(1);
   });
 });
 

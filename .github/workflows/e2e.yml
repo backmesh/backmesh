@@ -101,9 +101,9 @@ on:
         default: 0
       sccache:
         description: >-
-          with `version`, the sccache spike's check on each leg's first label
-          after its label member and burst: a nushell build through the loopback
-          proxy on the job's cache token, across a renewal
+          with `version`, the automatic sccache cache's check on each leg's first label
+          after its label member and burst: a nushell build through the runner's
+          loopback server on the job's cache token, across a renewal
           (experiments/sccache), in the summary and the sccache-<cloud> artifact
         type: boolean
         default: false
@@ -693,8 +693,8 @@ jobs:
           path: ${{ runner.temp }}/burst-${{ matrix.cloud }}/
           if-no-files-found: warn
 
-      # The sccache spike's check (experiments/sccache), on the leg's first
-      # label: the proxy on this cloud's per-job token, across a renewal.
+      # The automatic sccache cache's check (experiments/sccache), on the leg's first
+      # label: the server on this cloud's per-job token, across a renewal.
       - name: sccache on the test org's runners
         id: sccache
         if: ${{ !cancelled() && steps.install.outcome == 'success' && inputs.sccache }}
