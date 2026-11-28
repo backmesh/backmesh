@@ -15,9 +15,11 @@
 // their VM ran. A job is watched until it's started, or for `WATCH_MS`;
 // JobStarted stays the fallback.
 //
-// The cost: about `BOOT_RANKS.length + PAST_BOOT_S.length` reads a runner
-// submitted, shared by the route's watched runs, each conditional on
-// the run's last ETag (a 304 costs none of the hourly limit); at most 60 a
+// The cost: at most `AFTER_S.length` reads a run's wave, and
+// `BOOT_RANKS.length + PAST_BOOT_S.length` a runner submitted, each read
+// time spent on one of the route's watched runs, the oldest job's first, so
+// many runs waiting on one route don't multiply it. Each read is conditional
+// on the run's last ETag (a 304 costs none of the hourly limit); at most 60 a
 // minute, 5 at once, for GitHub's secondary limits; none below a reserve of
 // the hourly limit, nor while GitHub asks for a pause. Each run's watch logs
 // its reads as `job start reads`.
@@ -29,8 +31,11 @@ import type { RunJobs } from '../github/runs.js';
 import type { JobMessage } from '../github/types.js';
 import type { Route } from './routes.js';
 
-// Seconds from a job's JobAssigned, for a runner already waiting.
+// Seconds from a job's JobAssigned, for a runner already waiting; one the
+// limits held back longer than LATE_MS is skipped, as that runner's job
+// would have started by then.
 export const AFTER_S = [3, 8, 15];
+const LATE_MS = 5_000;
 // From each submit on the route: these ranks of the planner's boot estimate
 // for the route's label (the one a cue's runner is timed by), then these
 // seconds past the last, for a boot slower than most.
@@ -38,7 +43,7 @@ export const BOOT_RANKS = [0.25, 0.5, 0.75, 0.9];
 export const PAST_BOOT_S = [10, 20, 40];
 // A job not started by then is left to JobStarted.
 const WATCH_MS = 30 * 60_000;
-// Due reads a little apart share one.
+// A run's due reads a little apart share one.
 const GAP_MS = 2_000;
 const PER_MS = 60 / 60_000;
 const AT_ONCE = 5;
@@ -85,7 +90,8 @@ const key = (job: JobMessage) =>
 
 export class Starts {
   private readonly runs = new Map<string, Run>();
-  // Each route's read times from its submits, by route code, ascending.
+  // Each route's read times from its submits not yet spent, by route code,
+  // ascending.
   private readonly boots = new Map<string, number[]>();
   private tokens = AT_ONCE;
   private reading = 0;
@@ -140,33 +146,52 @@ export class Starts {
     }
   }
 
-  // After each runner's submit on `route`: reads around when it should be
-  // up, for whichever of the route's watched jobs it takes.
+  // After each runner's submit on `route`: read times around when it should
+  // be up, each one read of the route's watched runs.
   submitted(route: Route): void {
     const now = this.now();
     const boots = BOOT_RANKS.map((p) => now + this.deps.boot(route, p));
     const last = Math.max(...boots);
     const at = [...boots, ...PAST_BOOT_S.map((s) => last + s * 1000)];
-    const kept = (this.boots.get(route.code) ?? []).filter(
-      (t) => t > now - WATCH_MS,
-    );
     this.boots.set(
       route.code,
-      [...kept, ...at].sort((a, b) => a - b),
+      [...(this.boots.get(route.code) ?? []), ...at].sort((a, b) => a - b),
     );
   }
 
-  // A run's next read: its jobs' first slot since its last read, and since
-  // each job's JobAssigned, at least a gap after that read.
-  private due(run: Run): number {
+  // A run's next read after its jobs' JobAssigned: their first time since
+  // its last read and not too late, at least a gap after that read.
+  private early(run: Run, now: number): number {
     let due = Infinity;
     for (const w of run.jobs.values()) {
-      const after = Math.max(run.last, w.at);
-      const own = AFTER_S.map((s) => w.at + s * 1000).find((t) => t > after);
-      const boot = this.boots.get(w.route.code)?.find((t) => t > after);
-      due = Math.min(due, own ?? Infinity, boot ?? Infinity);
+      const after = Math.max(run.last, w.at, now - LATE_MS);
+      const at = AFTER_S.map((s) => w.at + s * 1000).find((t) => t > after);
+      due = Math.min(due, at ?? Infinity);
     }
     return Math.max(due, run.last + GAP_MS);
+  }
+
+  // The route's runs to read for its submits' due read times, one run a
+  // time: those with a job assigned by the latest, its oldest job first,
+  // then the least recently read,
+  // each at least a gap after its last read. Undefined while every such
+  // run is reading or within its gap, so the times wait for one.
+  private forBoots(code: string, due: number[]): Run[] | undefined {
+    const oldest = (run: Run) =>
+      Math.min(
+        ...[...run.jobs.values()]
+          .filter((w) => w.route.code === code && w.at < due.at(-1)!)
+          .map((w) => w.at),
+      );
+    const runs = [...this.runs.values()].filter((run) =>
+      Number.isFinite(oldest(run)),
+    );
+    const ready = runs
+      .filter((run) => !run.reading && this.now() >= run.last + GAP_MS)
+      .sort((a, b) => oldest(a) - oldest(b) || a.last - b.last);
+    return runs.length && !ready.length
+      ? undefined
+      : ready.slice(0, due.length);
   }
 
   // Ends a run's watch, logging its reads, once no job is left.
@@ -188,7 +213,7 @@ export class Starts {
     }
   }
 
-  // Starts each due run's read, earliest due first, while the limits allow.
+  // Starts the due reads while the limits allow.
   poll(): Promise<void> {
     const now = this.now();
     this.tokens = Math.min(
@@ -202,17 +227,33 @@ export class Starts {
       this.end(run);
     }
     if (now < this.heldUntil) return Promise.resolve();
-    const due = [...this.runs.values()]
-      .filter((run) => !run.reading)
-      .map((run) => ({ run, at: this.due(run) }))
-      .filter(({ at }) => at <= now)
-      .sort((a, b) => a.at - b.at)
-      .map(({ run }) => run);
     const reads: Promise<void>[] = [];
-    for (const run of due) {
-      if (this.tokens < 1 || this.reading >= AT_ONCE) break;
+    const read = (run: Run) => {
+      if (this.tokens < 1 || this.reading >= AT_ONCE) return false;
       this.tokens -= 1;
       reads.push(this.read(run));
+      return true;
+    };
+    // JobAssigned's reads first, the earliest due first: they're few, and
+    // a runner already waiting starts its job at once.
+    const early = [...this.runs.values()]
+      .filter((run) => !run.reading)
+      .map((run) => ({ run, at: this.early(run, now) }))
+      .filter(({ at }) => at <= now)
+      .sort((a, b) => a.at - b.at);
+    for (const { run } of early) if (!read(run)) break;
+    // Then the submits': a read time the limits hold back stays due; one no
+    // run needs is spent.
+    for (const [code, times] of this.boots) {
+      const due = times.filter((t) => t <= now);
+      if (!due.length) continue;
+      const runs = this.forBoots(code, due);
+      if (!runs) continue;
+      let spent = 0;
+      while (spent < runs.length && read(runs[spent]!)) spent++;
+      const held = spent < runs.length;
+      times.splice(0, held ? spent : due.length);
+      if (!times.length) this.boots.delete(code);
     }
     return Promise.all(reads).then(() => undefined);
   }

@@ -35,13 +35,13 @@ function starts(
   list: (run: WorkflowRun, etag?: string) => Listed[] | RunJobs = () => [],
 ) {
   let now = 0;
-  const reads: { at: number; etag?: string }[] = [];
+  const reads: { at: number; etag?: string; run: number }[] = [];
   const started: { route: Route; job: JobMessage; startedAt: number }[] = [];
   const logs: Record<string, unknown>[] = [];
   const waiting = new Set([RUNNER]);
   const watch = new Starts({
     jobs: async (run, etag) => {
-      reads.push({ at: now, etag });
+      reads.push({ at: now, etag, run: run.runId });
       const answer = list(run, etag);
       return Array.isArray(answer)
         ? { etag: `"${reads.length}"`, jobs: answer, rate: RATE }
@@ -128,17 +128,51 @@ describe('Starts', () => {
     expect(s.reads).toHaveLength(10);
   });
 
-  it("reads every watched run of a route around a submit's boot, from its job's JobAssigned on", async () => {
+  it("spends each submit read time on one of the route's runs, from its job's JobAssigned on", async () => {
     const s = starts(() => [queued()]);
     s.watch.submitted(ROUTE);
     await s.until(30_000);
     s.watch.observe(ROUTE, assignedJob({ workflowRunId: 1 }));
     s.watch.observe(ROUTE, assignedJob({ workflowRunId: 2 }));
-    await s.until(52_000);
-    // The submit's 25 s read was before the JobAssigned; its 50 s one isn't.
-    expect(s.reads.map((r) => r.at / 1000)).toEqual([
-      33, 33, 38, 38, 45, 45, 50, 50,
+    await s.until(200_000);
+    // The submit's 25 s time was before either JobAssigned; 50 s and later
+    // go to one run each, the one read least recently of two jobs as old.
+    const runs = (from: number) =>
+      s.reads.filter((r) => r.at >= from).map((r) => [r.at / 1000, r.run]);
+    expect(runs(50_000)).toEqual([
+      [50, 1],
+      [75, 2],
+      [90, 1],
+      [100, 2],
+      [110, 1],
+      [130, 2],
     ]);
+  });
+
+  it("reads 50 one-job runs under the cap, at most once a submit time, a later run's JobAssigned reads before them", async () => {
+    const s = starts(() => [queued()]);
+    for (let run = 1; run <= 50; run++) {
+      s.watch.observe(ROUTE, assignedJob({ workflowRunId: run }));
+      s.watch.submitted(ROUTE);
+    }
+    await s.until(30_000);
+    // The cap: 5 at first, then one a second.
+    expect(s.reads.length).toBeLessThanOrEqual(5 + 30);
+    // A run assigned now gets its 3 s read on time, ahead of the submits'
+    // overdue 25 s times.
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 51 }));
+    await s.until(33_000);
+    expect(s.reads.at(-1)).toMatchObject({ at: 33_000, run: 51 });
+    // The submits' times, one run each: of jobs as old, the least recently
+    // read.
+    const before = s.reads.length;
+    await s.until(40_000);
+    const next = s.reads.slice(before).map((r) => r.run);
+    expect(next.length).toBeGreaterThan(0);
+    expect(new Set(next).size).toBe(next.length);
+    await s.until(30 * 60_000);
+    // 3 a job and 7 a submit, at most.
+    expect(s.reads.length).toBeLessThanOrEqual(51 * 3 + 50 * 7);
   });
 
   it('starts a job whose runner the list names only on a later read', async () => {
@@ -268,6 +302,8 @@ describe('Starts', () => {
     watch.submitted(ROUTE);
     for (; now <= 120_000; now += 1_000) await watch.poll();
     expect(calls).toHaveLength(1);
+    // After the hold, one read for the submit's times it held; JobAssigned's
+    // are too late by then.
     for (; now <= 31 * 60_000; now += 10_000) await watch.poll();
     expect(calls).toHaveLength(2);
     expect(logs).toEqual([
