@@ -5448,18 +5448,191 @@ import {
   mkdir as mkdir4,
   readFile as readFile6,
   rename as rename2,
-  rm as rm4,
+  rm as rm5,
   stat as stat2,
   statfs,
-  writeFile as writeFile5
+  writeFile as writeFile6
 } from "node:fs/promises";
 import {
   createServer
 } from "node:http";
 import { join as join7 } from "node:path";
-import { pipeline as pipeline2 } from "node:stream/promises";
+import { pipeline as pipeline3 } from "node:stream/promises";
 import { setTimeout as sleep3 } from "node:timers/promises";
-var PORTS = { sccache: 4230 }, UPLOADS = 8, DRAIN_MS = 240000, READ_MS = 1e4, BREAK_AFTER = 5, FREE_MIN = 2000000000, RENEW_MS = 259200000, newStats = () => ({
+
+// src/cache/auto/registry.ts
+import { createHash as createHash4, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { rm as rm4, writeFile as writeFile5 } from "node:fs/promises";
+import { Readable as Readable2 } from "node:stream";
+import { pipeline as pipeline2 } from "node:stream/promises";
+var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
+  ...new Set((ownOnly ? [file.prefixes.own] : [file.prefixes.own, file.prefixes.base, file.prefixes.default]).filter((p) => !!p))
+] : [];
+function registry2(c) {
+  let blobs = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map;
+  c.last(async () => {
+    for (let [tag, body] of manifests) {
+      let m = JSON.parse(body.toString());
+      if ([m.config, ...m.layers ?? []].map((d) => d?.digest).some((d) => !d || blobs.get(d)?.failed))
+        continue;
+      let file = c.newFile();
+      await writeFile5(file, body), c.upload(`${DIR}manifests/${name(tag)}`, file, body.length);
+    }
+    for (let [tag, gate] of gates) {
+      let body = JSON.stringify(gate), file = c.newFile();
+      await writeFile5(file, body), c.upload(`${DIR}gate/${tag}.json`, file, body.length);
+    }
+  });
+  async function lookManifest(s, file, ref) {
+    for (let r of refs(file)) {
+      let found = await find(s, [r], `${DIR}manifests/${name(ref)}`);
+      if (!found)
+        continue;
+      let body = Buffer.from(await found.res.arrayBuffer()), m = JSON.parse(body.toString()), listed = new Set(await s.list(`${r}${DIR}blobs/`));
+      if ([m.config, ...m.layers ?? []].filter((d) => !d || !listed.has(`${r}${DIR}blobs/${name(d.digest)}`)).length)
+        continue;
+      let written = Date.parse(found.res.headers.get("last-modified") ?? "");
+      if (r === file?.prefixes.own && Date.now() - written > RENEW_MS)
+        manifests.set(ref, body);
+      return body;
+    }
+    return;
+  }
+  let fetched = /* @__PURE__ */ new Map;
+  async function getManifest(ref) {
+    let mine = manifests.get(ref);
+    if (mine)
+      return mine;
+    if (!fetched.has(ref))
+      fetched.set(ref, c.ready(MANIFEST_WAIT_MS).then((file) => c.lookup(LOOKUP_MS, (s) => lookManifest(s, file, ref))));
+    return fetched.get(ref);
+  }
+  async function getGate(tag) {
+    let mine = gates.get(tag);
+    if (mine)
+      return mine;
+    let file = await c.ready();
+    return await c.lookup(LOOKUP_MS, async (s) => {
+      let f = await find(s, refs(file), `${DIR}gate/${tag}.json`);
+      return f && await f.res.json();
+    }) ?? {};
+  }
+  let end = (res, status, headers = {}) => {
+    res.writeHead(status, headers), res.end();
+  };
+  return async (req, res) => {
+    let url = new URL(req.url, "http://x"), path = url.pathname, m;
+    if (path === "/v2/" || path === "/v2")
+      return end(res, 200, {
+        "docker-distribution-api-version": "registry/2.0"
+      });
+    if (m = BUILD.exec(path)) {
+      let tag = m[1], gate = await getGate(tag);
+      if (req.method === "POST") {
+        let ms = Number(url.searchParams.get("ms")), was = builds.get(tag);
+        if (was === "cold")
+          gates.set(tag, { cold: ms });
+        else if (was === "warm" && gate.cold && ms > 0.8 * gate.cold)
+          gates.set(tag, { off: Date.now() + OFF_MS });
+        return end(res, 204);
+      }
+      let state = "off";
+      if (!gate.off || gate.off < Date.now())
+        state = await getManifest(tag) ? "warm" : "cold";
+      if (state !== "off")
+        builds.set(tag, state);
+      return res.writeHead(200, { "content-type": "text/plain" }), res.end(state);
+    }
+    if ((m = BLOB.exec(path)) && (req.method === "GET" || req.method === "HEAD")) {
+      let digest = m[2], mine = blobs.get(digest), head = req.method === "HEAD";
+      if (mine?.file || head && mine && !mine.failed) {
+        if (c.stats.hits++, res.writeHead(200, { "docker-content-digest": digest }), head || !mine.file)
+          return res.end();
+        return await pipeline2(createReadStream(mine.file), res);
+      }
+      let file = await c.ready(), found = (await c.lookup(LOOKUP_MS, (s) => find(s, refs(file, head), `${DIR}blobs/${name(digest)}`)))?.res, at = Date.parse(found?.headers.get("last-modified") ?? "");
+      if (head && found && Date.now() - at > RENEW_MS)
+        await found.body?.cancel(), found = void 0;
+      if (!found)
+        return c.stats.misses++, end(res, 404);
+      c.stats.hits++;
+      let size = found.headers.get("content-length");
+      if (res.writeHead(200, {
+        "docker-content-digest": digest,
+        "content-type": "application/octet-stream",
+        ...size && { "content-length": size }
+      }), head)
+        return await found.body?.cancel(), res.end();
+      return c.stats.bytesRead += Number(size ?? 0), await pipeline2(Readable2.fromWeb(found.body), res);
+    }
+    if (m = UPLOAD.exec(path)) {
+      let repo = m[1], id = m[2];
+      if (req.method === "POST" && !id)
+        id = randomUUID(), uploads.set(id, c.newFile());
+      let staged = uploads.get(id);
+      if (!staged)
+        return end(res, 404);
+      let spooled = await c.spool(req, staged);
+      if (!spooled)
+        return uploads.delete(id), end(res, 202);
+      let { size } = spooled, digest = url.searchParams.get("digest");
+      if (req.method === "PATCH" || req.method === "POST" && !digest)
+        return end(res, 202, {
+          location: `/v2/${repo}/blobs/uploads/${id}`,
+          "docker-upload-uuid": id,
+          range: `0-${Math.max(size - 1, 0)}`
+        });
+      uploads.delete(id);
+      let hash = createHash4("sha256");
+      if (await pipeline2(createReadStream(staged), hash), `sha256:${hash.digest("hex")}` !== digest)
+        return await rm4(staged, { force: !0 }), end(res, 400);
+      if (blobs.has(digest) && !blobs.get(digest).failed)
+        await rm4(staged, { force: !0 });
+      else {
+        let b = { file: staged };
+        blobs.set(digest, b), c.upload(`${DIR}blobs/${name(digest)}`, staged, size, (ok) => {
+          delete b.file, b.failed = !ok;
+        });
+      }
+      return end(res, 201, {
+        location: `/v2/${repo}/blobs/${digest}`,
+        "docker-content-digest": digest
+      });
+    }
+    if (m = MANIFEST.exec(path)) {
+      let ref = m[2];
+      if (req.method === "PUT") {
+        let chunks = [];
+        for await (let chunk of req)
+          chunks.push(chunk);
+        let body = Buffer.concat(chunks), digest = sha3(body);
+        for (let at of /* @__PURE__ */ new Set([ref, digest]))
+          manifests.set(at, body);
+        return end(res, 201, {
+          location: `/v2/${m[1]}/manifests/${digest}`,
+          "docker-content-digest": digest
+        });
+      }
+      if (req.method === "GET" || req.method === "HEAD") {
+        let body = await getManifest(ref);
+        if (!body)
+          return c.stats.misses++, end(res, 404);
+        c.stats.hits++, c.stats.bytesRead += body.length;
+        let type = JSON.parse(body.toString()).mediaType ?? "application/vnd.oci.image.manifest.v1+json";
+        return res.writeHead(200, {
+          "content-type": type,
+          "content-length": body.length,
+          "docker-content-digest": sha3(body)
+        }), res.end(req.method === "HEAD" ? void 0 : body);
+      }
+    }
+    end(res, 405);
+  };
+}
+
+// src/cache/auto/serve.ts
+var PORTS = { sccache: 4230, docker: 4231 }, UPLOADS = 8, DRAIN_MS = 240000, READ_MS = 1e4, BREAK_AFTER = 5, FREE_MIN = 2000000000, RENEW_MS = 259200000, newStats = () => ({
   hits: 0,
   misses: 0,
   bytesRead: 0,
@@ -5531,7 +5704,7 @@ function webdav(c) {
           return;
         });
         if (w && written.get(path)?.file)
-          await rm4(w.file, { force: !0 });
+          await rm5(w.file, { force: !0 });
         else if (w)
           written.set(path, w), c.upload(`sccache/${path}`, w.file, w.size, () => delete w.file);
       }
@@ -5559,13 +5732,13 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     if (file?.state !== "ready")
       throw Error("no cache token yet");
     return file;
-  }, queue = [], seq = 0, newFile = () => join7(spoolDir, String(seq++)), broken = 0, stopping = !1, drained = new AbortController, warn = (msg, path, error) => console.log(JSON.stringify({ msg, path, error: String(error).slice(0, 300) })), lines = /* @__PURE__ */ new Map, note = async (kind, s) => {
+  }, queue = [], lasts = [], seq = 0, newFile = () => join7(spoolDir, String(seq++)), broken = 0, stopping = !1, drained = new AbortController, warn = (msg, path, error) => console.log(JSON.stringify({ msg, path, error: String(error).slice(0, 300) })), lines = /* @__PURE__ */ new Map, note = async (kind, s) => {
     let line = statsLine(kind, s);
     if (lines.get(kind) === line)
       return;
     lines.set(kind, line);
     let path = join7(state, kind);
-    await writeFile5(`${path}.new`, `${line}
+    await writeFile6(`${path}.new`, `${line}
 `).catch(() => {
       return;
     }), await rename2(`${path}.new`, path).catch(() => {
@@ -5579,7 +5752,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           idle.splice(0).forEach((f) => f());
       });
   }
-  let ctxs = { sccache: ((kind) => {
+  let ctxOf = (kind) => {
     let stats = newStats(), send = async (key, file, size, count) => {
       let f = await latest();
       while (f?.state === "pending" && !stopping)
@@ -5600,7 +5773,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
             stats.dropped++;
           warn(`${kind} upload failed`, key, error);
         } finally {
-          done?.(ok), await rm4(file, { force: !0 }), note(kind, stats);
+          done?.(ok), await rm5(file, { force: !0 }), note(kind, stats);
         }
       }), pump();
     }, roomFor = async (size) => {
@@ -5630,16 +5803,16 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
         }
       },
       newFile,
-      async spool(req) {
-        let file = newFile(), f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
+      async spool(req, file = newFile()) {
+        let f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
         if (!writable || !await roomFor(length)) {
-          req.resume(), await new Promise((r) => req.once("end", r).once("error", r)), await rm4(file, { force: !0 }), stats.dropped++;
+          req.resume(), await new Promise((r) => req.once("end", r).once("error", r)), await rm5(file, { force: !0 }), stats.dropped++;
           return;
         }
         try {
-          await pipeline2(req, createWriteStream(file));
+          await pipeline3(req, createWriteStream(file, { flags: "a" }));
         } catch (error) {
-          throw await rm4(file, { force: !0 }), error;
+          throw await rm5(file, { force: !0 }), error;
         }
         return { file, size: (await stat2(file)).size };
       },
@@ -5647,13 +5820,17 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
         if (!await roomFor(body.length))
           return;
         let file = newFile();
-        await writeFile5(file, body), queueUpload(key, file, body.length, !1);
+        await writeFile6(file, body), queueUpload(key, file, body.length, !1);
       },
       upload: (key, file, size, done) => queueUpload(key, file, size, !0, done),
+      last: (f) => void lasts.push(f),
       warn
     };
-  })("sccache") }, handlers = { sccache: webdav(ctxs.sccache) }, servers = [], bound = { ...ports };
-  for (let kind of ["sccache"]) {
+  }, ctxs = { sccache: ctxOf("sccache"), docker: ctxOf("docker") }, handlers = {
+    sccache: webdav(ctxs.sccache),
+    docker: registry2(ctxs.docker)
+  }, servers = [], bound = { ...ports };
+  for (let kind of ["sccache", "docker"]) {
     let c = ctxs[kind], server = createServer(async (req, res) => {
       try {
         await handlers[kind](req, res);
@@ -5669,24 +5846,27 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     });
     await new Promise((resolve, reject) => server.once("error", reject).listen(ports[kind], "127.0.0.1", resolve)), bound[kind] = server.address().port, servers.push(server);
   }
-  return await writeFile5(join7(state, "serving"), `${process.pid}
+  return await writeFile6(join7(state, "serving"), `${process.pid}
 `), {
     ports: bound,
     async close() {
-      await rm4(join7(state, "serving"), { force: !0 }), stopping = !0;
+      await rm5(join7(state, "serving"), { force: !0 }), stopping = !0;
       for (let s of servers)
         s.close();
-      let end = new AbortController, wait = (ms) => Promise.race([
+      let end = new AbortController, deadline = Date.now() + drainMs, wait = (ms) => Promise.race([
         new Promise((r) => active || queue.length ? idle.push(r) : r()),
         sleep3(Math.max(ms, 0), void 0, { signal: end.signal }).catch(() => {
           return;
         })
       ]);
-      await wait(drainMs), drained.abort(), await wait(1000), end.abort(), await rm4(spoolDir, { recursive: !0, force: !0 });
-      for (let kind of ["sccache"])
+      await wait(drainMs);
+      for (let f of lasts)
+        await f();
+      await wait(deadline - Date.now()), drained.abort(), await wait(1000), end.abort(), await rm5(spoolDir, { recursive: !0, force: !0 });
+      for (let kind of ["sccache", "docker"])
         if (lines.has(kind))
           await note(kind, ctxs[kind].stats);
-      return { sccache: ctxs.sccache.stats };
+      return { sccache: ctxs.sccache.stats, docker: ctxs.docker.stats };
     }
   };
 }
