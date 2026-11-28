@@ -152,6 +152,81 @@ targets_cmd() {
   exec "$real" "${globals[@]}" "${cmd[@]}" "${opts[@]}" -- "${kept[@]}"
 }
 
+# The automatic Docker layer cache: a build the job gave no builder or cache
+# of its own gets BuildKit's registry cache on the automatic caches' loopback
+# server (auto-cache.mjs serve) while that serves, on the VM's Docker with
+# the containerd image store, whose own builder exports a cache. The server
+# says, per build, `warm`, `cold` or `off` (src/cache/auto/registry.ts), and
+# hears its time after. Returns, for the real CLI unchanged, when it steps
+# aside: the job's own builder or cache, the legacy builder, a multi-platform
+# build, BACKMESH_AUTO_CACHE=false or BACKMESH_AUTO_CACHE_DOCKER=false, or a
+# Dockerfile that copies its whole context, .git included, before its first
+# RUN.
+build_cmd() {
+  local state=${BACKMESH_AUTO_STATE:-} pid arg n i file='' target='' context tag cache from=() start status
+  if [[ $1 == build ]]; then shift; else shift 2; fi
+  (($#)) && [[ -n $state && ${BACKMESH_AUTO_CACHE:-} != false && ${BACKMESH_AUTO_CACHE_DOCKER:-} != false \
+    && ${DOCKER_BUILDKIT:-1} != 0 && -z ${BUILDX_BUILDER:-} ]] || return 0
+  read -r pid 2>/dev/null <"$state/serving" && kill -0 "$pid" 2>/dev/null || return 0
+  for ((i = 1; i <= $#; i++)); do
+    arg=${!i} n=$((i + 1))
+    case $arg in
+      --builder | --builder=* | --cache-from* | --cache-to* | --platform=*,*) return 0 ;;
+      --platform) [[ ${!n-} != *,* ]] || return 0 ;;
+      -f | --file) file=${!n-} ;;
+      --file=*) file=${arg#*=} ;;
+      --target) target=${!n-} ;;
+      --target=*) target=${arg#*=} ;;
+    esac
+  done
+  context=${!#}
+  file=${file:-$context/Dockerfile}
+  [[ -f $state/docker-store ]] || query info --format '{{range .DriverStatus}}{{index . 1}} {{end}}' >"$state/docker-store" 2>/dev/null
+  [[ $(cat "$state/docker-store" 2>/dev/null) == *io.containerd.snapshotter* ]] || return 0
+  whole_context "$file" "$context" && return 0
+  # One cache image a build: the job, the directory, the Dockerfile and target.
+  tag=$(printf '%s\n' "${GITHUB_JOB-}" "$PWD" "$file" "$target" | sha256sum | cut -c1-32)
+  # Up to 30 s for a pending token, then 20 s for the lookup.
+  cache=$(curl -sf -m 60 "http://127.0.0.1:4231/backmesh/build/$tag") || return 0
+  [[ $cache == warm || $cache == cold ]] || return 0
+  local ref=127.0.0.1:4231/backmesh-cache:$tag
+  [[ $cache == warm ]] && from=(--cache-from "type=registry,ref=$ref")
+  start=${EPOCHREALTIME/./}
+  "$real" buildx build "${from[@]}" \
+    --cache-to "type=registry,ref=$ref,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" "$@"
+  status=$?
+  if ((status == 0)); then
+    curl -sf -m 5 -X POST "http://127.0.0.1:4231/backmesh/build/$tag?ms=$(((${EPOCHREALTIME/./} - start) / 1000))" >/dev/null || true
+  fi
+  exit "$status"
+}
+
+# Whether Dockerfile $1 has a stage whose first COPY or ADD from the context
+# $2 copies all of it before the stage's first RUN, and the .dockerignore
+# leaves .git in: every checkout's context differs, so no later layer hits.
+whole_context() {
+  [[ -f $1 && -d $2 ]] || return 1
+  local ignore
+  for ignore in "$1.dockerignore" "$2/.dockerignore"; do
+    if [[ -f $ignore ]]; then
+      grep -qE '^[[:space:]]*(\./)?(\.git|\*)/?[[:space:]]*$' "$ignore" && return 1
+      break
+    fi
+  done
+  awk '{ $1 = toupper($1) }
+    $1 == "FROM" { open = 1; next }
+    open && $1 == "RUN" { open = 0 }
+    open && ($1 == "COPY" || $1 == "ADD") {
+      if ($0 ~ /--from/) next
+      open = 0
+      gsub(/[][",]/, " ")
+      n = 0
+      for (i = 2; i <= NF; i++) if ($i !~ /^--/) src[++n] = $i
+      for (i = 1; i < n; i++) if (src[i] == "." || src[i] == "./") found = 1
+    }
+    END { exit !found }' "$1"
+}
+
 main() {
   globals=() cmd=()
   local args=("$@") i=0 arg
@@ -179,6 +254,11 @@ main() {
           kill | stop | rm | remove | restart | pause | update | rename) cmd=(container "$second") rest=("${args[@]:i+2}") ;;
         esac
         ;;
+    esac
+  fi
+  if ((${#globals[@]} == 0)); then
+    case "$first $second" in
+      'build '* | 'buildx build' | 'image build' | 'builder build') build_cmd "${args[@]:i}" ;;
     esac
   fi
   case ${cmd[*]: -1} in
