@@ -417,6 +417,55 @@ describe('CacheTokens', () => {
     expect(t.mints).toHaveLength(3);
   });
 
+  it('mints apart for another repository, ref, region or a fork pull request', async () => {
+    const fake = fakeApi();
+    const facts: Record<number, RunFacts> = {
+      99: run(),
+      100: run({ headBranch: 'other' }),
+      101: run({ repoId: 8, headRepository: 'acme/lib' }),
+      102: run({
+        headRepository: 'fork/app',
+        pullRequests: [{ number: 5, baseRef: 'main' }],
+      }),
+    };
+    const cache = new CacheTokens({
+      api: fake.api,
+      install: 'abc12',
+      buckets: [],
+      run: async (_, __, runId) => facts[runId]!,
+      region: async (runner) =>
+        runner.endsWith('5') ? 'us-west-2' : 'us-east-2',
+      log: () => {},
+      now: fake.clock.get,
+    });
+    const ref = (repo: string, at: string) =>
+      `acme/${repo}/.github/workflows/ci.yml@${at}`;
+    const starts = [
+      {},
+      { workflowRunId: 100, jobWorkflowRef: ref('app', 'refs/heads/other') },
+      {
+        workflowRunId: 101,
+        repositoryName: 'lib',
+        jobWorkflowRef: ref('lib', 'refs/heads/feature'),
+      },
+      {
+        workflowRunId: 102,
+        eventName: 'pull_request',
+        jobWorkflowRef: ref('app', 'refs/pull/5/merge'),
+      },
+      // Run 99 again, in another region.
+      {},
+    ];
+    for (const [i, fields] of starts.entries()) {
+      const n = `bmabc12-a4-0000000${i + 1}`;
+      await cache.prepare(n);
+      cache.started(route, { ...started(n), ...fields });
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(fake.mints).toHaveLength(5);
+    expect(new Set(fake.mints.map((m) => JSON.stringify(m))).size).toBe(5);
+  });
+
   it("reads a run's facts once for its burst's runners, and again after a failed read", async () => {
     const reads: number[] = [];
     let fail = true;

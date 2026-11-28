@@ -304,7 +304,9 @@ export class CacheTokens {
       body: { lifetimeSeconds: LIFETIME_S, grants },
     });
     this.mints.set(k, { tokens, at: now });
-    tokens.catch(() => this.mints.delete(k));
+    tokens.catch(() => {
+      if (this.mints.get(k)?.tokens === tokens) this.mints.delete(k);
+    });
     return { tokens, at: now, shared: false };
   }
 
