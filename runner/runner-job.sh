@@ -279,7 +279,7 @@ auto_lines() {
     ms=$((ready - started)) && ((ms > 0)) || ms=0
     printf 'backmesh cache: auto the cache token came at +%d.%d s\n' $((ms / 1000)) $((ms % 1000 / 100))
   fi
-  cat "$dir/lines" 2>/dev/null || true
+  cat "$dir/lines" "$dir/sccache" 2>/dev/null || true
 }
 
 # The job-completed hook: the job's facts for the save, which runs as root
@@ -373,7 +373,7 @@ main() {
   local stats=$root/home/runner/.backmesh-job-stats name=${BACKMESH_RUNNER_NAME:-unknown}
   (sample_job "$stats" 0 "$name") || true
   sampler "$stats" & local sampler=$!
-  local work=$root/workspace/actions-runner/_work copier="" restorer=""
+  local work=$root/workspace/actions-runner/_work copier="" restorer="" server=""
   local token=$root/run/anycloud-secrets/_bm-cache-$name/BACKMESH_CACHE
   local auto=$root/home/runner/.backmesh-auto
   # The hooks write and read it only when a restorer runs.
@@ -382,6 +382,8 @@ main() {
     mkdir -p "$auto"
     copy_cache_token "$token" "$work" & copier=$!
     node "$auto_cache" restore "$token" "$auto" & restorer=$!
+    # Before the job's first rustc: sccache's storage (rustc-wrapper.sh).
+    node "$auto_cache" serve "$token" "$auto" & server=$!
   fi
   local out watcher
   exec {out}> >(watch_runner)
@@ -436,7 +438,10 @@ main() {
     print ""
   }' "$marks" 2>/dev/null || true
   log "The runner exited with $status"
+  # The server drains its uploads as the saves run.
+  if [[ -n $server ]]; then kill -TERM "$server" 2>/dev/null || true; fi
   upload_caches "$work" "$name" "$token" "$auto"
+  if [[ -n $server ]]; then wait "$server" 2>/dev/null || log "The automatic caches' server exited with $?"; fi
   return "$status"
 }
 
