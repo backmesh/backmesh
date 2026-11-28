@@ -5633,7 +5633,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           } catch (error) {
             stats.errors++, stats.dropped++, warn(`${kind} upload failed`, key, error);
           } finally {
-            await rm4(file, { force: !0 }), done?.(ok), note(kind, stats);
+            done?.(ok), await rm4(file, { force: !0 }), note(kind, stats);
           }
         }), pump();
       },
