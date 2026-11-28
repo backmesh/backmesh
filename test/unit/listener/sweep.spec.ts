@@ -141,7 +141,7 @@ describe('planSweep', () => {
     ).toEqual([`${REF}e/npm/v1/1-old/manifest.json`]);
   });
 
-  it("deletes each sccache object 7 days after its write, and counts a ref's in the cap", () => {
+  it('deletes each sccache object 7 days after its write, and past the cap the oldest first', () => {
     const obj = (ref: string, path: string, at: number, size = 30) => ({
       key: `${ref}sccache/${path}`,
       size,
@@ -152,22 +152,29 @@ describe('planSweep', () => {
       obj(OTHER, 'a/1', NOW - 6 * DAY),
       obj(OTHER, 'a/2', NOW - 2 * DAY),
     ];
-    // A read moves no object's time.
     expect(planSweep([old, ...busy], NOW)).toEqual([old.key]);
-    // Past the cap, another ref's go before the default branch's, then the
-    // user's entries.
+    // Past the cap, another ref's go before the default branch's, each
+    // object oldest first, then the user's entries; one written in the last
+    // hour stays.
     const pr = OTHER.replace('b'.repeat(32), 'c'.repeat(32));
+    const fresh = obj(OTHER, 'a/3', NOW - 10 * 60_000);
     const objects = [
       ...busy,
+      fresh,
       obj(pr, 'a/1', NOW - 3 * DAY),
       ...entry(OTHER, 'user-1', NOW - 5 * DAY, 30),
     ];
     expect(planSweep(objects, NOW, 130, new Set([OTHER]))).toEqual([
       `${pr}sccache/a/1`,
+      busy[0]!.key,
     ]);
-    expect(planSweep(objects, NOW, 70, new Set([OTHER])).sort()).toEqual(
-      [`${pr}sccache/a/1`, ...busy.map((o) => o.key)].sort(),
-    );
+    expect(planSweep(objects, NOW, 40, new Set([OTHER]))).toEqual([
+      `${pr}sccache/a/1`,
+      ...busy.map((o) => o.key),
+      `${OTHER}e/npm/v1/user-1/manifest.json`,
+      `${OTHER}e/npm/v1/user-1/p00.tar.zst`,
+      `${OTHER}e/npm/v1/user-1/p01.tar.zst`,
+    ]);
   });
 });
 
@@ -276,6 +283,50 @@ describe('sweepBuckets', () => {
       true,
     );
     expect(most).toBeGreaterThan(1);
+  });
+});
+
+describe('sweepBuckets, a failed delete', () => {
+  it('goes on to the rest, and keeps the pieces of an entry whose manifest stays', async () => {
+    const objects = [
+      ...entry(REF, 'stuck', NOW - 8 * DAY),
+      ...entry(REF, 'old', NOW - 8 * DAY),
+    ];
+    const deleted: string[] = [];
+    const logs: Record<string, unknown>[] = [];
+    const api = {
+      listBucketObjects: async () => ({
+        entries: objects.map((o) => ({
+          kind: 'object' as const,
+          key: o.key,
+          sizeBytes: o.size,
+          lastModifiedAt: o.modified,
+        })),
+        nextCursor: null,
+      }),
+      deleteBucketObject: async ({
+        query,
+      }: {
+        query: { remotePath: string };
+      }) => {
+        if (query.remotePath.includes('/stuck/manifest'))
+          throw new Error('500');
+        deleted.push(query.remotePath);
+      },
+    };
+    await sweepBuckets(
+      api as unknown as Parameters<typeof sweepBuckets>[0],
+      [{ credentialName: 'c', bucket: 'b', region: 'r' }],
+      (e) => logs.push(e),
+      10e9,
+      NOW,
+    );
+    expect(deleted.sort()).toEqual(
+      entry(REF, 'old', NOW)
+        .map((o) => o.key)
+        .sort(),
+    );
+    expect(logs).toMatchObject([{ msg: 'cache swept', deleted: 3, failed: 1 }]);
   });
 });
 

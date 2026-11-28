@@ -19,10 +19,12 @@ if (command === 'restore' && token && state) {
 } else if (command === 'serve' && token && state) {
   const server = await serve(token, state);
   process.once('SIGTERM', async () => {
-    const s = await server.close();
-    console.log(
-      `backmesh-cache-auto sccache hits=${s.hits} misses=${s.misses} writes=${s.writes} bytes=${s.bytesWritten} dropped=${s.dropped} errors=${s.errors}`,
-    );
+    const all = await server.close();
+    for (const [kind, s] of Object.entries(all))
+      if (s.hits || s.misses || s.writes || s.dropped || s.errors)
+        console.log(
+          `backmesh-cache-auto ${kind} hits=${s.hits} misses=${s.misses} writes=${s.writes} bytes=${s.bytesWritten} dropped=${s.dropped} errors=${s.errors}`,
+        );
     process.exit(0);
   });
 } else if (command === 'save' && token && state && work)
