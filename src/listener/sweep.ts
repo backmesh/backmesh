@@ -27,8 +27,8 @@ const ENTRY =
 const HOUR = 3_600_000;
 const DELETES = 16;
 // The loopback server's objects, `cache/<repo>/<ref>/sccache/<path>`
-// (auto/serve.ts): one pseudo-entry for each ref, aged by its newest write,
-// as a read moves no object's time.
+// (auto/serve.ts): each 7 days after its write, as entries, and a ref's
+// together one automatic entry past the cap.
 const KIND = /^((cache\/\d+\/)[0-9a-f]{32}\/)sccache\//;
 
 // The keys to delete, each entry's manifest before its pieces. `defaults`:
@@ -61,6 +61,10 @@ export function planSweep(
   >();
   for (const o of objects) {
     const k = KIND.exec(o.key);
+    if (k && now - o.modified > 7 * DAY) {
+      out.push(o.key);
+      continue;
+    }
     if (k) {
       const g = kinds.get(k[0]) ?? {
         repo: k[2]!,
@@ -149,19 +153,15 @@ export function planSweep(
     fresh: now - e.manifest!.modified < HOUR && e === newest.get(e.line),
     drop: () => drop(e),
   }));
-  for (const g of kinds.values()) {
-    const all = () => out.push(...g.keys.map((o) => o.key));
-    if (now - g.newest > 7 * DAY) all();
-    else
-      capped.push({
-        repo: g.repo,
-        tier: Number(defaults.has(g.ref)),
-        at: g.newest,
-        bytes: g.bytes,
-        fresh: now - g.newest < HOUR,
-        drop: all,
-      });
-  }
+  for (const g of kinds.values())
+    capped.push({
+      repo: g.repo,
+      tier: Number(defaults.has(g.ref)),
+      at: g.newest,
+      bytes: g.bytes,
+      fresh: now - g.newest < HOUR,
+      drop: () => out.push(...g.keys.map((o) => o.key)),
+    });
   for (const e of capped) kept.set(e.repo, (kept.get(e.repo) ?? 0) + e.bytes);
   for (const e of capped.sort((a, b) => a.tier - b.tier || a.at - b.at)) {
     if (kept.get(e.repo)! <= cap || e.fresh) continue;
