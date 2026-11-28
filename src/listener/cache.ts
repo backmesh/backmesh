@@ -27,6 +27,13 @@ const ORPHAN_MS = 10 * 60_000;
 const DAY = 24 * 3_600_000;
 // A run's facts serve its burst's jobs: one read, not one per job.
 const RUN_KEPT_MS = 10 * 60_000;
+// The same grants' tokens serve each runner that asks this soon after their
+// mint: a run's runners in one region ask for the same, and a GCP mint takes
+// seconds (v0.7.3-rc.2's burst: 5.8 s from the start heard to the token's
+// save, against 1.5 s on AWS and 0.35 s on Azure). They're renewed on the
+// mint's schedule, so each still has over 10 minutes when it's saved.
+const SHARED_MS = 2 * 60_000;
+const LIFETIME_S = 900;
 
 export type Refs = Partial<Record<RefLabel, string>>;
 
@@ -111,6 +118,9 @@ interface Runner {
   ended?: boolean;
 }
 
+type Minted = Awaited<ReturnType<AnycloudApi['mintStorageTokens']>>;
+type Grants = Parameters<AnycloudApi['mintStorageTokens']>[0]['body']['grants'];
+
 export class CacheTokens {
   private readonly runners = new Map<string, Runner>();
   // Default branches' ref prefixes, which the sweep keeps longest.
@@ -119,6 +129,11 @@ export class CacheTokens {
   private readonly runs = new Map<
     string,
     { facts: Promise<RunFacts>; at: number }
+  >();
+  // Mints by credentials, region and grants.
+  private readonly mints = new Map<
+    string,
+    { tokens: Promise<Minted>; at: number }
   >();
 
   constructor(private readonly deps: CacheDeps) {}
@@ -271,6 +286,28 @@ export class CacheTokens {
     return { region, bucket: bucketName(this.deps.install, region), refs };
   }
 
+  // One mint for the same grants within SHARED_MS; a failed one is dropped.
+  private minted(
+    credentialName: string,
+    region: string,
+    grants: Grants,
+  ): { tokens: Promise<Minted>; at: number; shared: boolean } {
+    const now = this.now();
+    for (const [k, { at }] of this.mints)
+      if (now - at > SHARED_MS) this.mints.delete(k);
+    const k = JSON.stringify([credentialName, region, grants]);
+    const kept = this.mints.get(k);
+    if (kept) return { ...kept, shared: true };
+    const tokens = this.deps.api.mintStorageTokens({
+      params: { credentialName },
+      query: { region },
+      body: { lifetimeSeconds: LIFETIME_S, grants },
+    });
+    this.mints.set(k, { tokens, at: now });
+    tokens.catch(() => this.mints.delete(k));
+    return { tokens, at: now, shared: false };
+  }
+
   // A refused mint (a 4xx but a 401 or a version mismatch) turns the cache
   // off for this runner; anything else is retried in 30 seconds.
   private async mint(runner: Runner): Promise<void> {
@@ -286,18 +323,18 @@ export class CacheTokens {
           [refs.own, refs.base, refs.default].filter((p) => p !== undefined),
         ),
       ];
-      const response = await this.deps.api.mintStorageTokens({
-        params: { credentialName: runner.job!.route.credentials },
-        query: { region },
-        body: {
-          lifetimeSeconds: 900,
-          grants: prefixes.map((prefix) =>
-            prefix === refs.own
-              ? { bucket, prefix, mode: 'readwrite', noDelete: true }
-              : { bucket, prefix, mode: 'read' },
-          ),
-        },
-      });
+      const asked = this.now();
+      const minted = this.minted(
+        runner.job!.route.credentials,
+        region,
+        prefixes.map((prefix) =>
+          prefix === refs.own
+            ? { bucket, prefix, mode: 'readwrite', noDelete: true }
+            : { bucket, prefix, mode: 'read' },
+        ),
+      );
+      const response = await minted.tokens;
+      const mintMs = this.now() - asked;
       const tokens = response.tokens.map(
         ({ grants, expiresAt, credentials }) => ({
           prefixes: grants.map((i) => prefixes[i]!),
@@ -321,7 +358,7 @@ export class CacheTokens {
           name: m.jobDisplayName,
         },
       });
-      runner.next = this.now() + RENEW_MS;
+      runner.next = minted.at + RENEW_MS;
       if (!runner.ready) {
         runner.ready = true;
         const { at, rest } = runner.job!;
@@ -333,6 +370,9 @@ export class CacheTokens {
           ms: this.now() - at,
           source: rest === undefined ? 'JobStarted' : 'jobs list',
           heard: start === null ? null : at - start,
+          // Of `ms`, the mint's, and whether another runner's served it.
+          mintMs,
+          shared: minted.shared,
         });
       }
     } catch (error) {
