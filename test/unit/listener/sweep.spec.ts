@@ -141,25 +141,19 @@ describe('planSweep', () => {
     ).toEqual([`${REF}e/npm/v1/1-old/manifest.json`]);
   });
 
-  it("ages each ref's sccache objects by its newest, and counts them in the cap", () => {
+  it("deletes each sccache object 7 days after its write, and counts a ref's in the cap", () => {
     const obj = (ref: string, path: string, at: number, size = 30) => ({
       key: `${ref}sccache/${path}`,
       size,
       modified: at,
     });
-    const quiet = [
-      obj(REF, 'a/1', NOW - 20 * DAY),
-      obj(REF, 'a/2', NOW - 8 * DAY),
-    ];
+    const old = obj(OTHER, 'a/0', NOW - 8 * DAY);
     const busy = [
-      obj(OTHER, 'a/1', NOW - 30 * DAY),
+      obj(OTHER, 'a/1', NOW - 6 * DAY),
       obj(OTHER, 'a/2', NOW - 2 * DAY),
     ];
-    // A ref idle for 7 days goes whole; one written since keeps even its
-    // oldest objects.
-    expect(planSweep([...quiet, ...busy], NOW).sort()).toEqual(
-      quiet.map((o) => o.key).sort(),
-    );
+    // A read moves no object's time.
+    expect(planSweep([old, ...busy], NOW)).toEqual([old.key]);
     // Past the cap, another ref's go before the default branch's, then the
     // user's entries.
     const pr = OTHER.replace('b'.repeat(32), 'c'.repeat(32));
