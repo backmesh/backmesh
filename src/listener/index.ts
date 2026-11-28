@@ -34,7 +34,11 @@ import { listenerRunnerGroup, runListener } from './listener.js';
 import { Planner } from './prewarm.js';
 import { Retrier } from './retry.js';
 import { codeOf, parseRoutes, RUNNERS_ENV } from './routes.js';
-import { anycloudRunnerJobs, runnerVm } from './runner-jobs.js';
+import {
+  anycloudRunnerJobs,
+  runnerVm,
+  type RunnerJobs,
+} from './runner-jobs.js';
 import { Quotas } from './quota.js';
 import { readQuotaStatus } from '../runners/quota.js';
 import { Scaler } from './scaler.js';
@@ -194,9 +198,23 @@ const listening = control.listen(async (signal) => {
     waiting: (route, runner) =>
       codeOf(install, runner) === route.code && cache.waiting(runner),
     started: (route, job, startedAt) => cache.started(route, job, startedAt),
+    boot: (route, p) => planner.boot(route.label, p),
     log,
   });
-  const jobs = anycloudRunnerJobs(api, install, env('BACKMESH_RUNNER_IMAGE'));
+  const runnerJobs = anycloudRunnerJobs(
+    api,
+    install,
+    env('BACKMESH_RUNNER_IMAGE'),
+  );
+  // Each submit times the start reads for its route's jobs.
+  const jobs: RunnerJobs = {
+    ...runnerJobs,
+    submit: async (spec) => {
+      await runnerJobs.submit(spec);
+      const route = routes.find((r) => r.code === codeOf(install, spec.id));
+      if (route) starts.submitted(route);
+    },
+  };
   // A note on a run (a reclaim, a fork run held, the runtime limit), in the
   // listener's log: the App posts no check runs.
   const note = async (run: WorkflowRun, n: Note) =>
