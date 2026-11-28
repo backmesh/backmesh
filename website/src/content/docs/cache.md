@@ -133,9 +133,9 @@ the runners. `backmesh upgrade` creates the buckets for new regions, and
   `backmesh install --cache-cap <GB>`, which a re-run applies. Past the cap,
   the automatic caches go first, other branches' before the default
   branch's, then `backmesh/cache`'s, oldest first. A key that never changes is
-  saved again after its weekly miss. A branch's sccache objects count as one
-  automatic cache, deleted 7 days after the branch's last write to it, or
-  whole past the cap.
+  saved again after its weekly miss. sccache's objects go 7 days after each
+  was written, like a cache, and a branch's count as one automatic cache
+  past the cap.
 
 ## Rust
 
