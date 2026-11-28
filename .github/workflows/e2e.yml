@@ -99,6 +99,13 @@ on:
           burst artifact also gets the listener's cache-token lines
         type: number
         default: 0
+      burst-runs:
+        description: >-
+          with `burst`, that many workflow runs of one job each instead of
+          one run of that many jobs, for the listener's job start reads
+          across many runs waiting on one label
+        type: boolean
+        default: false
       sccache:
         description: >-
           with `version`, the sccache spike's check on each leg's first label
@@ -616,6 +623,7 @@ jobs:
           TARGET_REPO: ${{ inputs.org }}/e2e
           JOBS: ${{ inputs.burst }}
           HOLD: ${{ inputs.burst-hold }}
+          RUNS: ${{ inputs.burst-runs }}
         run: |
           export OUTPUT_DIR=$RUNNER_TEMP/burst-$CLOUD LABEL=$(jq -r '.include[0].label' <<<"$LABEL_MATRIX")
           mkdir -p "$OUTPUT_DIR"
@@ -635,7 +643,7 @@ jobs:
           backmesh logs --org "$ORG" --follow >"$OUTPUT_DIR/listener.log" 2>&1 &
           logs=$!
           trap 'kill $probe $logs 2>/dev/null; rm -f "$key"' EXIT
-          # A cancel cancels the burst's run and deletes its branch.
+          # A cancel cancels the burst's runs and deletes its branch.
           GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes" node benchmarks/control-plane-burst/run.ts &
           pid=$!
           trap 'kill -INT $pid; wait $pid' INT TERM

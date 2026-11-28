@@ -31,8 +31,15 @@ Figures, in the leg's summary and its `burst-<cloud>` artifact:
   sleeps that long after `Marker`, so a token later than the short job
   still lands and its log's Complete runner step says when.
 
+With `burst-runs`, the branch has that many workflows of one job each
+instead, so the burst is that many runs waiting on the label at once, as
+many pushes would be. That's how the listener's job start reads across many
+runs are tested. Each run's `report` job writes its own row,
+`results/<sha>-<shard>.json`, and retries when another run's write wins the
+branch first. `run.ts` waits for every row.
+
 On a timeout or a cancel, `run.ts` pushes `burst-cancel/<nonce>`, whose
-workflow cancels the burst's run. Otherwise its queued jobs would wait for
+workflow cancels the burst's runs. Otherwise its queued jobs would wait for
 the next leg's runners on the same label.
 
 ## Running it
