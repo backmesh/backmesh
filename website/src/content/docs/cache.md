@@ -78,7 +78,9 @@ change:
   without waiting: the runner uploads in the background and finishes after
   the job. Complete runner shows the job's hits, misses and writes. Before
   the job's cache token comes, a compile misses, and its write waits for the
-  token.
+  token. A read that takes over 10 seconds misses, and after 5 failed reads
+  in a row the job reads no more, so a bucket that can't be reached only
+  makes the build compile as it would without the cache.
 
 The runner restores what the same job, or the same matrix leg, used in its
 last run. The job doesn't wait for it: the tools and the package managers'
@@ -133,9 +135,9 @@ the runners. `backmesh upgrade` creates the buckets for new regions, and
   `backmesh install --cache-cap <GB>`, which a re-run applies. Past the cap,
   the automatic caches go first, other branches' before the default
   branch's, then `backmesh/cache`'s, oldest first. A key that never changes is
-  saved again after its weekly miss. sccache's objects go 7 days after each
-  was written, like a cache, and a branch's count as one automatic cache
-  past the cap.
+  saved again after its weekly miss. sccache's objects go 7 days after their
+  last use, as a hit on one a few days old writes it again, and past the
+  cap they go oldest first, with the automatic caches.
 
 ## Rust
 
