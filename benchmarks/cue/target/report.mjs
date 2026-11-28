@@ -1,7 +1,7 @@
 // The cue benchmark's target (benchmarks/cue/README.md): the report job,
 // once every bench job is done, reads their times and writes them to
-// results/<sha>.json on the results branch, where run.ts fetches them over
-// git (its deploy key reads no API).
+// results/<RESULT>.json on the results branch (the commit's SHA by default),
+// where run.ts fetches them over git (its deploy key reads no API).
 const {
   GH_TOKEN,
   GITHUB_API_URL,
@@ -9,6 +9,7 @@ const {
   GITHUB_RUN_ID,
   GITHUB_RUN_ATTEMPT,
   GITHUB_SHA,
+  RESULT = GITHUB_SHA,
 } = process.env;
 
 async function api(path, init = {}) {
@@ -47,11 +48,21 @@ const row = {
     })),
 };
 console.log(JSON.stringify(row, null, 2));
-await api(`/contents/results/${GITHUB_SHA}.json`, {
-  method: 'PUT',
-  body: JSON.stringify({
-    message: `Result for ${GITHUB_SHA}`,
-    branch: 'results',
-    content: Buffer.from(JSON.stringify(row)).toString('base64'),
-  }),
-});
+// The control-plane burst's one-job runs write at once, and a write that
+// lost the race for the branch is refused with a 409: try again.
+for (let attempt = 1; ; attempt++) {
+  try {
+    await api(`/contents/results/${RESULT}.json`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        message: `Result for ${RESULT}`,
+        branch: 'results',
+        content: Buffer.from(JSON.stringify(row)).toString('base64'),
+      }),
+    });
+    break;
+  } catch (error) {
+    if (attempt === 20 || !/: 409 /.test(String(error))) throw error;
+    await new Promise((r) => setTimeout(r, 1_000 + Math.random() * 4_000));
+  }
+}

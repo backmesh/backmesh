@@ -1,15 +1,16 @@
 // The control-plane burst (README.md): pushes the cue benchmark's target
 // (benchmarks/cue/target) to a burst/<nonce> branch of the test org's
-// repository as one workflow of JOBS jobs on LABEL, so they queue at once,
-// and reads their times from the row its report.mjs writes. Run by
-// e2e.yml's test-org leg, with `burst`, on the leg's installation:
+// repository as one workflow of JOBS jobs on LABEL, or with RUNS=true as
+// JOBS workflows of one job each, so they queue at once, and reads their
+// times from the rows its report.mjs writes. Run by e2e.yml's test-org leg,
+// with `burst`, on the leg's installation:
 //
 //   TARGET_REPO=backmesh-dryrun/e2e LABEL=backmesh-ubuntu-2404-4vcpu JOBS=60 \
 //   GIT_SSH_COMMAND='ssh -i <deploy key>' OUTPUT_DIR=… \
 //     node benchmarks/control-plane-burst/run.ts
 //
 // On a timeout or a cancel it pushes burst-cancel/<nonce>, whose workflow
-// cancels the burst's run, so no queued job is left for the next leg's
+// cancels the burst's runs, so no queued job is left for the next leg's
 // runners on the same label; then it deletes both branches.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -38,6 +39,9 @@ const out = env('OUTPUT_DIR');
 // Seconds each job sleeps after Marker, so a late cache token still lands
 // in the job and its time shows in the job's log; 0 adds no step.
 const hold = Number(process.env.HOLD ?? 0);
+// JOBS one-job runs instead of one run, for the listener's reads across
+// many runs waiting on one label.
+const runs = process.env.RUNS === 'true';
 // report.mjs reads one page of the run's jobs.
 if (!Number.isInteger(jobs) || jobs < 1 || jobs > 99) {
   throw new Error('JOBS takes 1 to 99 jobs: report.mjs reads 100 at most');
@@ -69,20 +73,36 @@ await mkdir(join(work, '.github/workflows'), { recursive: true });
 for (const file of ['package.json', 'yarn.lock', 'report.mjs']) {
   await copyFile(join(target, file), join(work, file));
 }
-await writeFile(
-  join(work, `.github/workflows/bench-${label}-w${jobs}.yml`),
-  (await readFile(join(target, 'bench.yml'), 'utf8'))
+const bench = await readFile(join(target, 'bench.yml'), 'utf8');
+const shards = Array.from({ length: jobs }, (_, i) => i + 1);
+// Each run's row is results/<sha>.json, or results/<sha>-<shard>.json for
+// one of the one-job runs.
+const workflow = (shards: number[], row?: number) =>
+  bench
     .replace('__LABEL__', label)
     .replace('__BRANCH__', BRANCH)
-    .replace(
-      '__SHARDS__',
-      JSON.stringify(Array.from({ length: jobs }, (_, i) => i + 1)),
-    )
+    .replace('__SHARDS__', JSON.stringify(shards))
     .replace(
       '        run: echo marker\n',
       `        run: echo marker\n${hold > 0 ? `\n      - name: Hold\n        run: sleep ${hold}\n` : ''}`,
-    ),
-);
+    )
+    .replace(
+      '          GH_TOKEN: ${{ github.token }}\n',
+      `          GH_TOKEN: \${{ github.token }}\n${row ? `          RESULT: \${{ github.sha }}-${row}\n` : ''}`,
+    );
+if (runs) {
+  for (const shard of shards) {
+    await writeFile(
+      join(work, `.github/workflows/bench-${label}-r${shard}.yml`),
+      workflow([shard], shard),
+    );
+  }
+} else {
+  await writeFile(
+    join(work, `.github/workflows/bench-${label}-w${jobs}.yml`),
+    workflow(shards),
+  );
+}
 await writeFile(
   join(work, '.github/workflows/cancel.yml'),
   `name: Cancel burst
@@ -100,7 +120,7 @@ jobs:
       - env:
           GH_TOKEN: \${{ github.token }}
           GH_REPO: \${{ github.repository }}
-        run: gh run list --branch ${BRANCH} --json databaseId --jq '.[].databaseId' | xargs -rn1 gh run cancel
+        run: gh run list --branch ${BRANCH} --limit 200 --json databaseId --jq '.[].databaseId' | xargs -rn1 gh run cancel
 `,
 );
 await git('add', '-A');
@@ -131,25 +151,33 @@ interface Step {
 }
 type Job = { createdAt: string; startedAt: string | null; steps: Step[] };
 
+// Every run's row, merged.
+const names = runs ? shards.map((s) => `${sha}-${s}`) : [sha];
+const rows = new Map<string, Job[]>();
 let row: { jobs: Job[] } | undefined;
 // A failed push or fetch cleans up too.
 try {
   await git('push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
   const deadline = Date.now() + RESULT_WAIT_MS;
-  while (!row && Date.now() < deadline) {
+  while (rows.size < names.length && Date.now() < deadline) {
     await sleep(15_000);
     await git('fetch', '-q', 'origin', 'results');
-    const text = await git('show', `FETCH_HEAD:results/${sha}.json`).catch(
-      () => undefined,
-    );
-    if (text) row = JSON.parse(text) as { jobs: Job[] };
+    for (const name of names.filter((n) => !rows.has(n))) {
+      const text = await git('show', `FETCH_HEAD:results/${name}.json`).catch(
+        () => undefined,
+      );
+      if (text) rows.set(name, (JSON.parse(text) as { jobs: Job[] }).jobs);
+    }
   }
+  if (rows.size === names.length) row = { jobs: [...rows.values()].flat() };
 } finally {
   done = true;
   await cleanUp(!row);
 }
 if (!row) {
-  throw new Error(`no row for ${sha} within ${RESULT_WAIT_MS / 60_000} min`);
+  throw new Error(
+    `${rows.size} of ${names.length} rows for ${sha} within ${RESULT_WAIT_MS / 60_000} min`,
+  );
 }
 
 // Nearest rank, over whole seconds, as GitHub's times are.
@@ -176,7 +204,7 @@ await writeFile(
   `${JSON.stringify({ ...result, row }, null, 2)}\n`,
 );
 const { failed, queuedToAssigned: a, queuedToFirstStep: f } = result;
-const summary = `Burst of ${jobs} jobs on \`${label}\`: ${failed} failed; queued to assigned p50 ${a.p50} s, p90 ${a.p90} s, max ${a.max} s; queued to first step p50 ${f.p50} s, p90 ${f.p90} s, max ${f.max} s.\n`;
+const summary = `Burst of ${jobs} jobs${runs ? ', one a run,' : ''} on \`${label}\`: ${failed} failed; queued to assigned p50 ${a.p50} s, p90 ${a.p90} s, max ${a.max} s; queued to first step p50 ${f.p50} s, p90 ${f.p90} s, max ${f.max} s.\n`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
