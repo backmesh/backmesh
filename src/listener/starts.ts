@@ -45,6 +45,9 @@ export const PAST_BOOT_S = [10, 20, 40];
 const WATCH_MS = 30 * 60_000;
 // A run's due reads a little apart share one.
 const GAP_MS = 2_000;
+// About one submit's read times apart: a run read this recently lets the
+// others have them.
+const RECENT_MS = 10_000;
 const PER_MS = 60 / 60_000;
 const AT_ONCE = 5;
 const READ_TIMEOUT_MS = 10_000;
@@ -172,10 +175,11 @@ export class Starts {
   }
 
   // The route's runs to read for its submits' due read times, one run a
-  // time: those with a job assigned by the latest, its oldest job first,
-  // then the least recently read,
-  // each at least a gap after its last read. Undefined while every such
-  // run is reading or within its gap, so the times wait for one.
+  // time: those with a job assigned by the latest, each at least a gap after
+  // its last read. Runs read within RECENT_MS go last, so a run whose job
+  // never starts doesn't take every time; then the oldest job's run first,
+  // then the least recently read. Undefined while every such run is reading
+  // or within its gap, so the times wait for one.
   private forBoots(code: string, due: number[]): Run[] | undefined {
     const oldest = (run: Run) =>
       Math.min(
@@ -186,9 +190,14 @@ export class Starts {
     const runs = [...this.runs.values()].filter((run) =>
       Number.isFinite(oldest(run)),
     );
+    const now = this.now();
+    const recent = (run: Run) => Number(now - run.last < RECENT_MS);
     const ready = runs
-      .filter((run) => !run.reading && this.now() >= run.last + GAP_MS)
-      .sort((a, b) => oldest(a) - oldest(b) || a.last - b.last);
+      .filter((run) => !run.reading && now >= run.last + GAP_MS)
+      .sort(
+        (a, b) =>
+          recent(a) - recent(b) || oldest(a) - oldest(b) || a.last - b.last,
+      );
     return runs.length && !ready.length
       ? undefined
       : ready.slice(0, due.length);
