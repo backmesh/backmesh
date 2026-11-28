@@ -33,6 +33,7 @@ const RATE = { remaining: 4_000, limit: 5_000, reset: 3_600_000 };
 // answer, or throws.
 function starts(
   list: (run: WorkflowRun, etag?: string) => Listed[] | RunJobs = () => [],
+  boot = (p: number) => p * 100_000,
 ) {
   let now = 0;
   const reads: { at: number; etag?: string; run: number }[] = [];
@@ -53,7 +54,7 @@ function starts(
       started.push({ route, job, startedAt });
     },
     // The `p` rank of a boot is p × 100 s: 25, 50, 75 and 90 s.
-    boot: (_, p) => p * 100_000,
+    boot: (_, p) => boot(p),
     log: (entry) => logs.push(entry),
     now: () => now,
   });
@@ -173,6 +174,42 @@ describe('Starts', () => {
     await s.until(30 * 60_000);
     // 3 a job and 7 a submit, at most.
     expect(s.reads.length).toBeLessThanOrEqual(51 * 3 + 50 * 7);
+  });
+
+  it("doesn't give every submit read time to a run whose job never starts", async () => {
+    const s = starts(() => [queued()]);
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 1 }));
+    await s.until(1_000);
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 2 }));
+    // Two submits 3 s apart: read times in pairs, past the 2 s gap.
+    s.watch.submitted(ROUTE);
+    await s.until(4_000);
+    s.watch.submitted(ROUTE);
+    await s.until(200_000);
+    const reads = (run: number) =>
+      s.reads.filter((r) => r.run === run && r.at > 20_000).length;
+    // Run 1 has the older job and takes the first of each pair; run 2 the
+    // second.
+    expect([reads(1), reads(2)]).toEqual([7, 7]);
+  });
+
+  it('keeps a read time the cap holds back due, and spends it a second later', async () => {
+    const s = starts(
+      () => [queued()],
+      () => 25_000,
+    );
+    for (let run = 1; run <= 8; run++)
+      s.watch.observe(ROUTE, assignedJob({ workflowRunId: run }));
+    // JobAssigned's reads are over, and the cap full again.
+    await s.until(60_000);
+    const before = s.reads.length;
+    // Two submits: 8 read times at 85 s.
+    s.watch.submitted(ROUTE);
+    s.watch.submitted(ROUTE);
+    await s.until(88_000);
+    const at = s.reads.slice(before).map((r) => r.at / 1000);
+    expect(at).toEqual([85, 85, 85, 85, 85, 86, 87, 88]);
+    expect(new Set(s.reads.slice(before).map((r) => r.run)).size).toBe(8);
   });
 
   it('starts a job whose runner the list names only on a later read', async () => {
