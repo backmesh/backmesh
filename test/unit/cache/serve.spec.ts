@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -38,6 +39,7 @@ async function server(
   prefixes: ReadyFile['prefixes'] = { own: OWN, default: DEF },
   put?: Store['put'],
   get?: Store['get'],
+  list?: Store['list'],
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'bm-serve-'));
   dirs.push(dir);
@@ -50,8 +52,15 @@ async function server(
     ...bucket.store,
     ...(put && { put }),
     ...(get && { get }),
+    ...(list && { list }),
   };
-  const s = await serve(token, dir, { sccache: 0 }, () => store, 2_000);
+  const s = await serve(
+    token,
+    dir,
+    { sccache: 0, docker: 0 },
+    () => store,
+    2_000,
+  );
   let closed = false;
   const close = async () => {
     if (closed) return undefined;
@@ -60,7 +69,8 @@ async function server(
   };
   closing.push(close);
   const url = (path: string) => `http://127.0.0.1:${s.ports.sccache}/${path}`;
-  return { dir, ready, objects: bucket.objects, url, close };
+  const docker = (path: string) => `http://127.0.0.1:${s.ports.docker}${path}`;
+  return { dir, ready, objects: bucket.objects, url, docker, close };
 }
 
 const settle = () => new Promise((ok) => setTimeout(ok, 50));
@@ -158,6 +168,27 @@ describe('the sccache server', () => {
   });
 });
 
+// An OCI blob upload as BuildKit makes one: POST, PATCH, then PUT with the
+// digest.
+async function pushBlob(base: (p: string) => string, data: string) {
+  const digest = `sha256:${createHash('sha256').update(data).digest('hex')}`;
+  const start = await fetch(base('/v2/backmesh-cache/blobs/uploads/'), {
+    method: 'POST',
+  });
+  const at = start.headers.get('location')!;
+  await fetch(base(at), { method: 'PATCH', body: data });
+  const put = await fetch(base(`${at}?digest=${digest}`), { method: 'PUT' });
+  return { digest, status: put.status };
+}
+const manifestOf = (...digests: string[]) =>
+  JSON.stringify({
+    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: { digest: digests[0] },
+    layers: digests.slice(1).map((digest) => ({ digest })),
+  });
+const blobKey = (ref: string, d: string) =>
+  `${ref}docker/blobs/${d.replace(':', '-')}`;
+
 describe('the sccache server on a failing store', () => {
   it('answers sccache’s startup check itself, while the store stalls', async () => {
     const s = await server(
@@ -211,5 +242,137 @@ describe('the sccache server on a failing store', () => {
     });
     expect([...s.objects.keys()]).toEqual([`${OWN}sccache/x`]);
     expect(s.objects.get(`${OWN}sccache/x`)?.toString()).toBe('mine');
+  });
+});
+
+describe('the Docker registry', () => {
+  it('takes a build’s blobs and manifest, serves them back, and uploads the manifest last', async () => {
+    const s = await server();
+    const build = await fetch(s.docker('/backmesh/build/ab12'));
+    expect(await build.text()).toBe('cold');
+    const config = await pushBlob(s.docker, 'config');
+    const layer = await pushBlob(s.docker, 'layer');
+    expect([config.status, layer.status]).toEqual([201, 201]);
+    const body = manifestOf(config.digest, layer.digest);
+    const put = await fetch(s.docker('/v2/backmesh-cache/manifests/ab12'), {
+      method: 'PUT',
+      body,
+    });
+    expect(put.status).toBe(201);
+    // The same job's next build reads them back.
+    const got = await fetch(s.docker('/v2/backmesh-cache/manifests/ab12'));
+    expect(await got.text()).toBe(body);
+    const blob = await fetch(
+      s.docker(`/v2/backmesh-cache/blobs/${layer.digest}`),
+    );
+    expect(await blob.text()).toBe('layer');
+    expect(
+      (
+        await fetch(s.docker('/backmesh/build/ab12?ms=1000'), {
+          method: 'POST',
+        })
+      ).status,
+    ).toBe(204);
+    await s.close();
+    expect(s.objects.get(blobKey(OWN, layer.digest))?.toString()).toBe('layer');
+    expect(s.objects.get(`${OWN}docker/manifests/ab12`)?.toString()).toBe(body);
+    expect(
+      JSON.parse(s.objects.get(`${OWN}docker/gate/ab12.json`)!.toString()),
+    ).toEqual({
+      cold: 1000,
+    });
+  });
+
+  it('serves a manifest only when every blob it names is under its ref', async () => {
+    const s = await server();
+    const [a, b] = ['sha256:' + 'a'.repeat(64), 'sha256:' + 'b'.repeat(64)];
+    s.objects.set(`${DEF}docker/manifests/a1`, Buffer.from(manifestOf(a, b)));
+    s.objects.set(blobKey(DEF, a), Buffer.from('a'));
+    expect(
+      (await fetch(s.docker('/v2/backmesh-cache/manifests/a1'))).status,
+    ).toBe(404);
+    expect(await (await fetch(s.docker('/backmesh/build/a1'))).text()).toBe(
+      'cold',
+    );
+    s.objects.set(`${DEF}docker/manifests/a2`, Buffer.from(manifestOf(a)));
+    expect(await (await fetch(s.docker('/backmesh/build/a2'))).text()).toBe(
+      'warm',
+    );
+    // An export's check counts own's blobs only; an import reads any ref's.
+    const url = s.docker(`/v2/backmesh-cache/blobs/${a}`);
+    expect((await fetch(url, { method: 'HEAD' })).status).toBe(404);
+    expect(await (await fetch(url)).text()).toBe('a');
+    await s.close();
+  });
+
+  it('has an export write again an own blob 3 days after its write', async () => {
+    const old = new Date(Date.now() - 4 * 24 * 3_600_000).toUTCString();
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async () => new Response('blob', { headers: { 'last-modified': old } }),
+    );
+    const url = s.docker(`/v2/backmesh-cache/blobs/sha256:${'a'.repeat(64)}`);
+    expect((await fetch(url, { method: 'HEAD' })).status).toBe(404);
+    expect(await (await fetch(url)).text()).toBe('blob');
+    await s.close();
+  });
+
+  it('writes own’s manifest again when an import reads it 3 days after its write', async () => {
+    const old = new Date(Date.now() - 4 * 24 * 3_600_000).toUTCString();
+    const a = 'sha256:' + 'a'.repeat(64);
+    const body = manifestOf(a);
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key) => {
+        if (key === `${OWN}docker/manifests/a1`)
+          return new Response(body, { headers: { 'last-modified': old } });
+        throw new Error(`GET ${key}: 404`);
+      },
+      async () => [blobKey(OWN, a)],
+    );
+    expect(await (await fetch(s.docker('/backmesh/build/a1'))).text()).toBe(
+      'warm',
+    );
+    await s.close();
+    expect(s.objects.get(`${OWN}docker/manifests/a1`)?.toString()).toBe(body);
+  });
+
+  it('keeps back a manifest whose blob failed to upload', async () => {
+    const bucket = new Map<string, string>();
+    const s = await server('ready', undefined, async (key, body) => {
+      if (key.includes('/blobs/')) throw new Error(`PUT ${key}: 500 no`);
+      bucket.set(key, await body.text());
+    });
+    const layer = await pushBlob(s.docker, 'layer');
+    await fetch(s.docker('/v2/backmesh-cache/manifests/af'), {
+      method: 'PUT',
+      body: manifestOf(layer.digest),
+    });
+    expect((await s.close())!.docker).toMatchObject({ errors: 1, dropped: 1 });
+    expect([...bucket.keys()]).toEqual([]);
+  });
+
+  it('turns a tag off for 7 days when its warm build isn’t 20% faster than its cold one', async () => {
+    const s = await server();
+    const a = 'sha256:' + 'a'.repeat(64);
+    s.objects.set(`${OWN}docker/manifests/5104`, Buffer.from(manifestOf(a)));
+    s.objects.set(blobKey(OWN, a), Buffer.from('a'));
+    s.objects.set(`${OWN}docker/gate/5104.json`, Buffer.from('{"cold":1000}'));
+    expect(await (await fetch(s.docker('/backmesh/build/5104'))).text()).toBe(
+      'warm',
+    );
+    await fetch(s.docker('/backmesh/build/5104?ms=900'), { method: 'POST' });
+    expect(await (await fetch(s.docker('/backmesh/build/5104'))).text()).toBe(
+      'off',
+    );
+    await s.close();
+    const gate = JSON.parse(
+      s.objects.get(`${OWN}docker/gate/5104.json`)!.toString(),
+    );
+    expect(gate.off).toBeGreaterThan(Date.now() + 6 * 24 * 3_600_000);
   });
 });

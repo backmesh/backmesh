@@ -26,10 +26,10 @@ const ENTRY =
   /^((cache\/\d+\/)[0-9a-f]{32}\/e\/([^/]+)\/[^/]+\/)([^/]+)\/(.+)$/;
 const HOUR = 3_600_000;
 const DELETES = 16;
-// The loopback server's objects, `cache/<repo>/<ref>/sccache/<path>`
-// (auto/serve.ts): each 7 days after its write, which a hit a few days old
-// renews, and past the cap each as an automatic entry.
-const KIND = /^((cache\/\d+\/)[0-9a-f]{32}\/)sccache\//;
+// The loopback server's objects, `cache/<repo>/<ref>/<sccache|docker>/…`
+// (auto/serve.ts): each 7 days after its write, which a use a few days
+// later renews, and past the cap each as an automatic entry.
+const KIND = /^((cache\/\d+\/)[0-9a-f]{32}\/)(sccache|docker)\//;
 
 // The keys to delete, each entry's manifest before its pieces. `defaults`:
 // the default branches' ref prefixes the listener has seen.
@@ -216,7 +216,8 @@ export async function sweepBuckets(
       // One call an object, DELETES at a time: every manifest first, so no
       // restore finds one whose pieces are gone; an entry whose manifest
       // stays keeps its pieces. A failed delete leaves the rest to go.
-      const first = (k: string) => k.endsWith('/manifest.json');
+      const first = (k: string) =>
+        k.endsWith('/manifest.json') || k.includes('/docker/manifests/');
       const kept: string[] = [];
       let failed = 0;
       let deleted = 0;

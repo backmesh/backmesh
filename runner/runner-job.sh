@@ -279,7 +279,7 @@ auto_lines() {
     ms=$((ready - started)) && ((ms > 0)) || ms=0
     printf 'backmesh cache: auto the cache token came at +%d.%d s\n' $((ms / 1000)) $((ms % 1000 / 100))
   fi
-  cat "$dir/lines" "$dir/sccache" 2>/dev/null || true
+  cat "$dir/lines" "$dir/sccache" "$dir/docker" 2>/dev/null || true
 }
 
 # The job-completed hook: the job's facts for the save, which runs as root
@@ -382,7 +382,8 @@ main() {
     mkdir -p "$auto"
     copy_cache_token "$token" "$work" & copier=$!
     node "$auto_cache" restore "$token" "$auto" & restorer=$!
-    # Before the job's first rustc: sccache's storage (rustc-wrapper.sh).
+    # Before the job's first rustc or docker build: sccache's storage
+    # (rustc-wrapper.sh) and BuildKit's registry cache (docker.sh).
     node "$auto_cache" serve "$token" "$auto" & server=$!
   fi
   local out watcher

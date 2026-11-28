@@ -1,7 +1,7 @@
-// The Docker layer cache spike's per-cloud check (README.md): pushes
-// target/docker-cache.yml and setup.sh, the shim and the proxy's bundle to a
-// docker-cache/<nonce> branch of the test org's repository, on LABEL, and
-// reads the row its job writes to the results branch. Run by e2e.yml's
+// The automatic Docker layer cache's per-cloud check (README.md): pushes
+// target/docker-cache.yml to a docker-cache/<nonce> branch of the test org's
+// repository, on LABEL, and reads the row its job writes to the results
+// branch. Run by e2e.yml's
 // test-org leg, with `dockercache`:
 //
 //   TARGET_REPO=backmesh-dryrun/e2e LABEL=backmesh-ubuntu-2404-4vcpu \
@@ -14,7 +14,6 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   appendFile,
-  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -45,7 +44,7 @@ const git = async (...args: string[]) =>
   (await run('git', args, { cwd: work })).stdout.trim();
 
 await git('clone', '-q', '--depth=1', `git@github.com:${repo}.git`, '.');
-await git('config', 'user.name', 'backmesh Docker cache spike');
+await git('config', 'user.name', 'backmesh Docker cache check');
 await git('config', 'user.email', 'docker-cache@users.noreply.github.com');
 if (!(await git('ls-remote', 'origin', 'refs/heads/results'))) {
   await git('switch', '-q', '--orphan', 'results');
@@ -55,9 +54,6 @@ if (!(await git('ls-remote', 'origin', 'refs/heads/results'))) {
 // Only the target's files: the repository's own workflows don't run.
 await git('switch', '-q', '--orphan', 'docker-cache');
 await mkdir(join(work, '.github/workflows'), { recursive: true });
-await mkdir(join(work, 'docker-cache/dist'), { recursive: true });
-for (const f of ['setup.sh', 'docker', 'dist/proxy.mjs'])
-  await copyFile(join(here, f), join(work, 'docker-cache', f));
 await writeFile(
   join(work, '.github/workflows/docker-cache.yml'),
   (await readFile(join(here, 'target/docker-cache.yml'), 'utf8'))
@@ -115,14 +111,8 @@ interface Row {
   conclusion: string;
   bucket: string;
   builds: Build[];
-  proxy: {
-    cloud: string;
-    hits: number;
-    writes: number;
-    bytesWritten: number;
-    errors: string[];
-    tokens: { id: string; ok: number }[];
-  } | null;
+  // The server's line (auto/serve.ts statsLine).
+  server: string;
 }
 let row: Row | undefined;
 try {
@@ -146,10 +136,8 @@ if (!row) {
 await mkdir(out, { recursive: true });
 await writeFile(join(out, 'result.json'), `${JSON.stringify(row, null, 2)}\n`);
 
-// Passes when the job did, every build passed, the cold builds wrote
-// through the proxy without an error and the warm ones read their writes
-// back.
-const p = row.proxy;
+// Passes when the job did, every build passed, the server wrote without an
+// error or a dropped write, and the warm builds read their writes back.
 const of = (arm: string, state: string) =>
   row!.builds.filter((b) => b.arm === arm && b.state === state);
 const median = (bs: Build[]) =>
@@ -157,11 +145,11 @@ const median = (bs: Build[]) =>
 const failures = [
   row.conclusion !== 'success' && `the job ended ${row.conclusion}`,
   row.builds.some((b) => b.code) && 'a build failed',
-  !p?.writes && 'nothing written',
+  !/ [1-9]\d* written/.test(row.server) && 'nothing written',
   of('on', 'warm').some((b) => !b.cached) && 'a warm build hit nothing',
-  p?.errors.length && `proxy errors: ${p.errors.slice(0, 3).join('; ')}`,
+  /errors|dropped/.test(row.server) && `the server: ${row.server}`,
 ].filter(Boolean);
-const summary = `Docker cache on \`${label}\` (${p?.cloud}, ${row.bucket}), healthchecks, median s over ${of('off', 'cold').length} rounds: off ${median(of('off', 'cold'))}, cold ${median(of('on', 'cold'))}, warm ${median(of('on', 'warm'))}, changed ${median(of('on', 'changed'))}; ${p?.writes} writes, ${p?.bytesWritten} bytes, ${p?.hits} hits; ${(p?.tokens ?? []).filter((t) => t.ok > 0).length} tokens used. ${failures.length ? `Failed: ${failures.join(', ')}.` : 'Passed.'}\n`;
+const summary = `Docker cache on \`${label}\` (${row.bucket}), healthchecks, median s over ${of('off', 'cold').length} rounds: off ${median(of('off', 'cold'))}, cold ${median(of('on', 'cold'))}, warm ${median(of('on', 'warm'))}, changed ${median(of('on', 'changed'))}; ${row.server || 'no server line'}. ${failures.length ? `Failed: ${failures.join(', ')}.` : 'Passed.'}\n`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);

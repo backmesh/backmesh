@@ -59,7 +59,6 @@ const templates = {
   sccache: await readFile(join(here, 'bench-sccache.yml'), 'utf8'),
   docker: await readFile(join(here, 'bench-docker.yml'), 'utf8'),
 };
-const dockerCache = join(here, '../../experiments/docker-cache');
 
 const results: Results = {
   date,
@@ -150,15 +149,10 @@ function parseLog(log: string) {
     if (text.startsWith('backmesh cache: auto ')) cache.push(text);
     const stat = /^sccache-stat (\S+) (\d+)$/.exec(text);
     if (stat) sccache[stat[1]!] = Number(stat[2]);
-    const setup = /^docker-cache-setup (\d+) ms, ready (\w+)$/.exec(text);
-    if (setup) docker.setupMs = Number(setup[1]);
-    if (setup) docker.ready = setup[2] === 'yes';
     const bytes = /^image-bytes (\d+)$/.exec(text);
     if (bytes) docker.imageBytes = Number(bytes[1]);
     if (text.startsWith('docker server ')) docker.version = text.slice(7);
     if (text.startsWith('docker store ')) docker.store = text.slice(13);
-    if (text.startsWith('docker-cache-proxy {'))
-      docker.proxy = JSON.parse(text.slice(19)) as Record<string, unknown>;
   }
   return {
     marks,
@@ -213,10 +207,11 @@ async function collect(runId: number): Promise<Run> {
 type State = 'cold' | 'warm' | 'changed';
 // `<label>` runs bench.yml on the label, `<label>/cache` bench-cache.yml,
 // `<label>/sccache` and `<label>/rust` bench-sccache.yml with the automatic
-// sccache cache on and off, `<label>/docker-<off|on|container>` bench-docker.yml in that mode.
+// sccache cache on and off, `<label>/docker-<off|on>` bench-docker.yml with
+// the automatic Docker layer cache off and on.
 async function arm(name: string) {
   const [label, kind = ''] = name.split('/') as [string, string?];
-  const mode = /^docker-(off|on|container)$/.exec(kind)?.[1];
+  const mode = /^docker-(off|on)$/.exec(kind)?.[1];
   const rust = kind === 'sccache' || kind === 'rust';
   const { dir, git, push } = await checkout();
   await mkdir(join(dir, '.github/workflows'), { recursive: true });
@@ -224,18 +219,9 @@ async function arm(name: string) {
     join(dir, '.github/workflows/bench.yml'),
     templates[mode ? 'docker' : rust ? 'sccache' : kind ? 'cache' : 'plain']
       .replaceAll('__LABEL__', label)
-      .replaceAll('__MODE__', mode ?? '')
+      .replaceAll('__MODE__', String(mode === 'on'))
       .replaceAll('__SCCACHE__', String(kind === 'sccache')),
   );
-  if (mode) {
-    await mkdir(join(dir, 'docker-cache/dist'), { recursive: true });
-    for (const f of ['setup.sh', 'docker', 'dist/proxy.mjs'])
-      await writeFile(
-        join(dir, 'docker-cache', f),
-        await readFile(join(dockerCache, f)),
-        { mode: 0o755 },
-      );
-  }
   let branch = '';
   return {
     name,

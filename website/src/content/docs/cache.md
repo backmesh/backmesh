@@ -53,7 +53,7 @@ own save at the end of the job, not in a `save` step followed by more steps.
 
 ## Automatic caches
 
-On backmesh's runners, every job also gets three caches without any workflow
+On backmesh's runners, every job also gets four caches without any workflow
 change:
 
 - **Tools.** The versions that `actions/setup-node`, `setup-python`,
@@ -81,6 +81,17 @@ change:
   token. A read that takes over 10 seconds misses, and after 5 failed reads
   in a row the job reads no more, so a bucket that can't be reached only
   makes the build compile as it would without the cache.
+- **Docker layers.** `docker build` and `docker buildx build` keep their
+  layers in the bucket, through BuildKit's registry cache, on the VM's own
+  Docker, so the build's images, `--load` and `docker run` work as before.
+  Each build has its cache, by job, directory, Dockerfile and `--target`.
+  Its next run, or a pull request's first, imports it, and a step whose
+  inputs didn't change is `CACHED`. Like Rust's, the export doesn't wait for
+  its upload. A Dockerfile that copies its whole context before its first
+  `RUN`, such as `COPY . .`, with a `.dockerignore` that doesn't leave `.git`
+  out, gets no cache: every checkout's `.git` differs, so no step after the
+  copy would hit. A build whose cached run isn't at least 20% faster than its
+  first gets no cache for 7 days, then tries again.
 
 The runner restores what the same job, or the same matrix leg, used in its
 last run. The job doesn't wait for it: the tools and the package managers'
@@ -103,13 +114,18 @@ by an expression counts as not caching. A step like this added to a job takes
 effect from the job's next run. Rust's compiles skip sccache, at once, in a
 job that sets its own `RUSTC_WRAPPER` (as `mozilla-actions/sccache-action`'s
 setup does), `CARGO_BUILD_RUSTC_WRAPPER` or a project `.cargo/config.toml`
-`rustc-wrapper`, or any `SCCACHE_` variable.
+`rustc-wrapper`, or any `SCCACHE_` variable. A Docker build runs as written
+when it names its own `--cache-from`, `--cache-to` or `--builder` (as
+`docker/build-push-action` does after `docker/setup-buildx-action`), with
+`BUILDX_BUILDER` set or `DOCKER_BUILDKIT=0`, or for more than one
+platform.
 
 **Turning it off.** Set `BACKMESH_AUTO_CACHE` to `false` in the workflow's or
 the job's `env:`. The runner reads it from the workflow file after the job, so
 that job saves nothing, and its next run restores nothing; Rust's compiles
-skip sccache from that run on. To turn off sccache alone, set
-`BACKMESH_AUTO_CACHE_SCCACHE` to `false`, in any `env:`, a step's included.
+skip sccache, and Docker builds the layer cache, from that run on. To turn
+off one alone, set `BACKMESH_AUTO_CACHE_SCCACHE` or
+`BACKMESH_AUTO_CACHE_DOCKER` to `false`, in any `env:`, a step's included.
 
 ```yaml
 env:
@@ -135,9 +151,9 @@ the runners. `backmesh upgrade` creates the buckets for new regions, and
   `backmesh install --cache-cap <GB>`, which a re-run applies. Past the cap,
   the automatic caches go first, other branches' before the default
   branch's, then `backmesh/cache`'s, oldest first. A key that never changes is
-  saved again after its weekly miss. sccache's objects go 7 days after their
-  last use, as a hit on one a few days old writes it again, and past the
-  cap they go oldest first, with the automatic caches.
+  saved again after its weekly miss. sccache's objects and Docker's layers go
+  7 days after their last use, as a use of one a few days old writes it
+  again, and past the cap they go oldest first, with the automatic caches.
 
 ## Rust
 
@@ -178,7 +194,12 @@ as `actions/cache` also requires, and GNU `cp` (coreutils) to save.
 - `actions/setup-node`'s and the other `setup-*` actions' built-in `cache:`
   input, and Docker's `type=gha` cache, use GitHub's cache. Use `backmesh/cache`
   with the same paths instead, or, for npm, Yarn and pnpm, remove `cache:` and
-  let the automatic cache keep them.
+  let the automatic cache keep them; for Docker, remove `cache-from` and
+  `cache-to`, and the builder `docker/setup-buildx-action` makes, and let the
+  automatic cache keep the layers.
+- The Docker layer cache needs the VM's Docker to have the containerd image
+  store, as backmesh's runners have. `docker compose build` and builds
+  through Docker's API, not its CLI, get none.
 - The automatic cache keeps only the default directories. A job that moves a
   package manager's cache, through `npm_config_cache`, `YARN_CACHE_FOLDER`,
   `XDG_CACHE_HOME` or `pnpm/action-setup`, gets no automatic cache for it.
