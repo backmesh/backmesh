@@ -157,3 +157,49 @@ describe('the sccache server', () => {
     expect(stats).toMatchObject({ writes: 0 });
   });
 });
+
+describe('the sccache server on a failing store', () => {
+  it('answers sccache’s startup check itself, while the store stalls', async () => {
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      () => new Promise<Response>(() => undefined),
+    );
+    const check = s.url('.sccache_check');
+    await fetch(check, { method: 'PUT', body: 'ok' });
+    const started = Date.now();
+    expect(await (await fetch(check)).text()).toBe('ok');
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await s.close();
+  });
+
+  it('stops reading after 5 reads in a row fail, each a miss', async () => {
+    let gets = 0;
+    const s = await server('ready', undefined, undefined, async (key) => {
+      gets++;
+      throw new Error(`GET ${key}: 500 down`);
+    });
+    for (let i = 0; i < 8; i++)
+      expect((await fetch(s.url(`x/${i}`))).status).toBe(404);
+    expect(gets).toBe(5);
+    expect((await s.close())!.sccache).toMatchObject({ misses: 8, errors: 5 });
+  });
+
+  it('writes own’s object again on a hit 3 days after its write, and answers a HEAD without its body', async () => {
+    const old = new Date(Date.now() - 4 * 24 * 3_600_000).toUTCString();
+    const s = await server('ready', undefined, undefined, async (key) => {
+      if (!key.endsWith('/x') && !key.endsWith('/y'))
+        throw new Error(`GET ${key}: 404`);
+      return new Response(key.startsWith(OWN) ? 'mine' : 'theirs', {
+        headers: { 'last-modified': old },
+      });
+    });
+    expect(await (await fetch(s.url('x'))).text()).toBe('mine');
+    const head = await fetch(s.url('y'), { method: 'HEAD' });
+    expect([head.status, await head.text()]).toEqual([200, '']);
+    await s.close();
+    expect([...s.objects.keys()]).toEqual([`${OWN}sccache/x`]);
+    expect(s.objects.get(`${OWN}sccache/x`)?.toString()).toBe('mine');
+  });
+});
