@@ -38,9 +38,10 @@ jobs:
         if: always() && env.BACKMESH_AUTO_CACHE_SCCACHE == 'true'
         working-directory: .
         run: |
-          sccache=/usr/local/libexec/backmesh/sccache
-          "$sccache" --show-stats --stats-format=json >"$RUNNER_TEMP/stats.json" || true
-          "$sccache" --show-stats || true
+          # The wrapper's sccache server, on its own port.
+          sccache() { SCCACHE_SERVER_PORT=4229 /usr/local/libexec/backmesh/sccache "$@"; }
+          sccache --show-stats --stats-format=json >"$RUNNER_TEMP/stats.json" || true
+          sccache --show-stats || true
           jq -r '.stats | "sccache-stat requests \(.compile_requests)",
             "sccache-stat hits \([.cache_hits.counts[]] | add // 0)",
             "sccache-stat misses \([.cache_misses.counts[]] | add // 0)",

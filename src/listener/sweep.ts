@@ -27,8 +27,8 @@ const ENTRY =
 const HOUR = 3_600_000;
 const DELETES = 16;
 // The loopback server's objects, `cache/<repo>/<ref>/sccache/<path>`
-// (auto/serve.ts): each 7 days after its write, as entries, and a ref's
-// together one automatic entry past the cap.
+// (auto/serve.ts): each 7 days after its write, which a hit a few days old
+// renews, and past the cap each as an automatic entry.
 const KIND = /^((cache\/\d+\/)[0-9a-f]{32}\/)sccache\//;
 
 // The keys to delete, each entry's manifest before its pieces. `defaults`:
@@ -55,10 +55,7 @@ export function planSweep(
     }
   >();
   const out: string[] = [];
-  const kinds = new Map<
-    string,
-    { repo: string; ref: string; keys: Listed[]; bytes: number; newest: number }
-  >();
+  const served: { repo: string; ref: string; o: Listed }[] = [];
   for (const o of objects) {
     const k = KIND.exec(o.key);
     if (k && now - o.modified > 7 * DAY) {
@@ -66,17 +63,7 @@ export function planSweep(
       continue;
     }
     if (k) {
-      const g = kinds.get(k[0]) ?? {
-        repo: k[2]!,
-        ref: k[1]!,
-        keys: [],
-        bytes: 0,
-        newest: 0,
-      };
-      g.keys.push(o);
-      g.bytes += o.size;
-      g.newest = Math.max(g.newest, o.modified);
-      kinds.set(k[0], g);
+      served.push({ repo: k[2]!, ref: k[1]!, o });
       continue;
     }
     const m = ENTRY.exec(o.key);
@@ -153,14 +140,14 @@ export function planSweep(
     fresh: now - e.manifest!.modified < HOUR && e === newest.get(e.line),
     drop: () => drop(e),
   }));
-  for (const g of kinds.values())
+  for (const { repo, ref, o } of served)
     capped.push({
-      repo: g.repo,
-      tier: Number(defaults.has(g.ref)),
-      at: g.newest,
-      bytes: g.bytes,
-      fresh: now - g.newest < HOUR,
-      drop: () => out.push(...g.keys.map((o) => o.key)),
+      repo,
+      tier: Number(defaults.has(ref)),
+      at: o.modified,
+      bytes: o.size,
+      fresh: now - o.modified < HOUR,
+      drop: () => out.push(o.key),
     });
   for (const e of capped) kept.set(e.repo, (kept.get(e.repo) ?? 0) + e.bytes);
   for (const e of capped.sort((a, b) => a.tier - b.tier || a.at - b.at)) {
@@ -227,25 +214,39 @@ export async function sweepBuckets(
       } while (cursor);
       const doomed = planSweep(objects, now, cap, defaults);
       // One call an object, DELETES at a time: every manifest first, so no
-      // restore finds one whose pieces are gone.
-      const last = (k: string) => !k.endsWith('/manifest.json');
-      for (const wave of [doomed.filter((k) => !last(k)), doomed.filter(last)])
-        for (let i = 0; i < wave.length; i += DELETES)
-          await Promise.all(
-            wave.slice(i, i + DELETES).map((remotePath) =>
-              api.deleteBucketObject({
-                params,
-                query: { region, remotePath },
-              }),
+      // restore finds one whose pieces are gone; an entry whose manifest
+      // stays keeps its pieces. A failed delete leaves the rest to go.
+      const first = (k: string) => k.endsWith('/manifest.json');
+      const kept: string[] = [];
+      let failed = 0;
+      let deleted = 0;
+      for (const wave of [
+        doomed.filter(first),
+        doomed.filter((k) => !first(k)),
+      ])
+        for (let i = 0; i < wave.length; i += DELETES) {
+          const batch = wave
+            .slice(i, i + DELETES)
+            .filter((k) => !kept.some((p) => k.startsWith(p)));
+          const results = await Promise.allSettled(
+            batch.map((remotePath) =>
+              api.deleteBucketObject({ params, query: { region, remotePath } }),
             ),
           );
+          results.forEach((r, n) => {
+            if (r.status === 'fulfilled') return void deleted++;
+            failed++;
+            if (first(batch[n]!)) kept.push(batch[n]!.slice(0, -13));
+          });
+        }
       const bytes = objects.reduce((sum, o) => sum + o.size, 0);
       log({
         msg: 'cache swept',
         bucket,
         objects: objects.length,
         bytes,
-        deleted: doomed.length,
+        deleted,
+        ...(failed && { failed }),
       });
     } catch (error) {
       log({ msg: 'cache sweep failed', bucket, error: String(error) });

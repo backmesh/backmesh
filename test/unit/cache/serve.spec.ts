@@ -37,6 +37,7 @@ async function server(
   state: 'ready' | 'pending' = 'ready',
   prefixes: ReadyFile['prefixes'] = { own: OWN, default: DEF },
   put?: Store['put'],
+  get?: Store['get'],
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'bm-serve-'));
   dirs.push(dir);
@@ -45,8 +46,12 @@ async function server(
   if (state === 'ready') await ready();
   else await writeFile(token, '{"v":1,"state":"pending"}');
   const bucket = memoryStore();
-  const store = put ? { ...bucket.store, put } : bucket.store;
-  const s = await serve(token, dir, 0, () => store, 2_000);
+  const store = {
+    ...bucket.store,
+    ...(put && { put }),
+    ...(get && { get }),
+  };
+  const s = await serve(token, dir, { sccache: 0 }, () => store, 2_000);
   let closed = false;
   const close = async () => {
     if (closed) return undefined;
@@ -54,7 +59,7 @@ async function server(
     return s.close();
   };
   closing.push(close);
-  const url = (path: string) => `http://127.0.0.1:${s.port}/${path}`;
+  const url = (path: string) => `http://127.0.0.1:${s.ports.sccache}/${path}`;
   return { dir, ready, objects: bucket.objects, url, close };
 }
 
@@ -73,7 +78,7 @@ describe('the sccache server', () => {
     const prop = await fetch(s.url('a/b/c'), { method: 'PROPFIND' });
     expect(prop.status).toBe(207);
     expect(await prop.text()).toContain('<D:getcontentlength>3<');
-    const stats = await s.close();
+    const { sccache: stats } = (await s.close())!;
     expect(s.objects.get(`${OWN}sccache/a/b/c`)?.toString()).toBe('obj');
     expect(stats).toMatchObject({ writes: 1, bytesWritten: 3, hits: 1 });
     expect(await readdir(s.dir)).not.toContain('serving');
@@ -92,7 +97,11 @@ describe('the sccache server', () => {
     expect((await fetch(s.url('z'))).status).toBe(404);
     expect((await fetch(s.url('z'), { method: 'PROPFIND' })).status).toBe(404);
     expect((await fetch(s.url('d/'), { method: 'MKCOL' })).status).toBe(201);
-    expect(await s.close()).toMatchObject({ hits: 2, misses: 1, errors: 0 });
+    expect((await s.close())!.sccache).toMatchObject({
+      hits: 2,
+      misses: 1,
+      errors: 0,
+    });
   });
 
   it('misses before the token, and uploads its writes once it comes', async () => {
@@ -102,7 +111,7 @@ describe('the sccache server', () => {
     await settle();
     expect(s.objects.size).toBe(0);
     await s.ready();
-    const stats = await s.close();
+    const stats = (await s.close())!.sccache;
     expect(s.objects.get(`${OWN}sccache/w`)?.toString()).toBe('early');
     expect(stats).toMatchObject({ misses: 1, writes: 1, dropped: 0 });
   });
@@ -110,11 +119,17 @@ describe('the sccache server', () => {
   it('drops the writes on a read-only ref, or with no token when the job ends', async () => {
     const ro = await server('ready', { default: DEF });
     await fetch(ro.url('w'), { method: 'PUT', body: 'x' });
-    expect(await ro.close()).toMatchObject({ writes: 0, dropped: 1 });
+    expect((await ro.close())!.sccache).toMatchObject({
+      writes: 0,
+      dropped: 1,
+    });
     expect(ro.objects.size).toBe(0);
     const never = await server('pending');
     await fetch(never.url('w'), { method: 'PUT', body: 'x' });
-    expect(await never.close()).toMatchObject({ writes: 0, dropped: 1 });
+    expect((await never.close())!.sccache).toMatchObject({
+      writes: 0,
+      dropped: 1,
+    });
   });
 
   it('counts a failed upload as dropped', async () => {
@@ -122,7 +137,11 @@ describe('the sccache server', () => {
       throw new Error('PUT k: 500 no');
     });
     await fetch(s.url('w'), { method: 'PUT', body: 'x' });
-    expect(await s.close()).toMatchObject({ writes: 0, dropped: 1, errors: 1 });
+    expect((await s.close())!.sccache).toMatchObject({
+      writes: 0,
+      dropped: 1,
+      errors: 1,
+    });
   });
 
   it('ends an upload still running at the drain’s end', async () => {
@@ -133,7 +152,7 @@ describe('the sccache server', () => {
     );
     await fetch(s.url('w'), { method: 'PUT', body: 'x' });
     const started = Date.now();
-    const stats = await s.close();
+    const stats = (await s.close())!.sccache;
     expect(Date.now() - started).toBeLessThan(4_000);
     expect(stats).toMatchObject({ writes: 0 });
   });
