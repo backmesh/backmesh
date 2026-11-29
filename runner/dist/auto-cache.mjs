@@ -5469,12 +5469,16 @@ import { pipeline as pipeline2 } from "node:stream/promises";
 var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
   ...new Set((ownOnly ? [file.prefixes.own] : [file.prefixes.own, file.prefixes.base, file.prefixes.default]).filter((p) => !!p))
 ] : [];
-function registry2(c) {
-  let blobs = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map;
+function registry2(c, lookupMs = LOOKUP_MS) {
+  let blobs = /* @__PURE__ */ new Map, served = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map;
   c.last(async () => {
+    let own = (await c.ready())?.prefixes.own, landed = (d) => {
+      let b = d && blobs.get(d);
+      return b ? !b.failed && !b.file : !!d && served.get(d) === own;
+    };
     for (let [tag, body] of manifests) {
       let m = JSON.parse(body.toString());
-      if ([m.config, ...m.layers ?? []].map((d) => d?.digest).some((d) => !d || blobs.get(d)?.failed))
+      if (![m.config, ...m.layers ?? []].every((d) => landed(d?.digest)))
         continue;
       let file = c.newFile();
       await writeFile5(file, body), c.upload(`${DIR}manifests/${name(tag)}`, file, body.length);
@@ -5492,6 +5496,8 @@ function registry2(c) {
       let body = Buffer.from(await found.res.arrayBuffer()), m = JSON.parse(body.toString()), listed = new Set(await s.list(`${r}${DIR}blobs/`));
       if ([m.config, ...m.layers ?? []].filter((d) => !d || !listed.has(`${r}${DIR}blobs/${name(d.digest)}`)).length)
         continue;
+      for (let d of [m.config, ...m.layers ?? []])
+        served.set(d.digest, r);
       let written = Date.parse(found.res.headers.get("last-modified") ?? "");
       if (r === file?.prefixes.own && Date.now() - written > RENEW_MS)
         manifests.set(ref, body);
@@ -5505,7 +5511,11 @@ function registry2(c) {
     if (mine)
       return mine;
     if (!fetched.has(ref))
-      fetched.set(ref, c.ready(MANIFEST_WAIT_MS).then((file) => c.lookup(LOOKUP_MS, (s) => lookManifest(s, file, ref))));
+      fetched.set(ref, c.ready(MANIFEST_WAIT_MS).then((file) => c.lookup(lookupMs, (s) => lookManifest(s, file, ref))).then((body) => {
+        if (body)
+          fetched.set(sha3(body), Promise.resolve(body));
+        return body;
+      }));
     return fetched.get(ref);
   }
   async function getGate(tag) {
@@ -5513,7 +5523,7 @@ function registry2(c) {
     if (mine)
       return mine;
     let file = await c.ready();
-    return await c.lookup(LOOKUP_MS, async (s) => {
+    return await c.lookup(lookupMs, async (s) => {
       let f = await find(s, refs(file), `${DIR}gate/${tag}.json`);
       return f && await f.res.json();
     }) ?? {};
@@ -5535,13 +5545,15 @@ function registry2(c) {
           gates.set(tag, { cold: ms });
         else if (was === "warm" && gate.cold && ms > 0.8 * gate.cold)
           gates.set(tag, { off: Date.now() + OFF_MS });
+        if (was)
+          builds.set(tag, "again");
         return end(res, 204);
       }
       let state = "off";
       if (!gate.off || gate.off < Date.now())
         state = await getManifest(tag) ? "warm" : "cold";
       if (state !== "off")
-        builds.set(tag, state);
+        builds.set(tag, builds.has(tag) ? "again" : state);
       return res.writeHead(200, { "content-type": "text/plain" }), res.end(state);
     }
     if ((m = BLOB.exec(path)) && (req.method === "GET" || req.method === "HEAD")) {
@@ -5551,11 +5563,24 @@ function registry2(c) {
           return res.end();
         return await pipeline2(createReadStream(mine.file), res);
       }
-      let file = await c.ready(), found = (await c.lookup(LOOKUP_MS, (s) => find(s, refs(file, head), `${DIR}blobs/${name(digest)}`)))?.res, at = Date.parse(found?.headers.get("last-modified") ?? "");
-      if (head && found && Date.now() - at > RENEW_MS)
+      let key = `${DIR}blobs/${name(digest)}`, at = served.get(digest), found;
+      if (!head && at)
+        try {
+          found = await c.must((s) => s.get(`${at}${key}`));
+        } catch (error) {
+          return c.stats.errors++, c.warn("docker blob read failed", digest, error), end(res, 502);
+        }
+      else {
+        let file = await c.ready();
+        found = (await c.lookup(lookupMs, (s) => find(s, refs(file, head), key)))?.res;
+      }
+      let written = Date.parse(found?.headers.get("last-modified") ?? "");
+      if (head && found && Date.now() - written > RENEW_MS)
         await found.body?.cancel(), found = void 0;
       if (!found)
         return c.stats.misses++, end(res, 404);
+      if (head && !blobs.has(digest))
+        blobs.set(digest, {});
       c.stats.hits++;
       let size = found.headers.get("content-length");
       if (res.writeHead(200, {
@@ -5632,7 +5657,7 @@ function registry2(c) {
 }
 
 // src/cache/auto/serve.ts
-var PORTS = { sccache: 4230, docker: 4231 }, UPLOADS = 8, DRAIN_MS = 240000, READ_MS = 1e4, BREAK_AFTER = 5, FREE_MIN = 2000000000, RENEW_MS = 259200000, newStats = () => ({
+var PORTS = { sccache: 4230, docker: 4231 }, UPLOADS = 8, DRAIN_MS = 240000, READ_MS = 1e4, MUST_WAIT_MS = 30000, BREAK_AFTER = 5, FREE_MIN = 2000000000, RENEW_MS = 259200000, newStats = () => ({
   hits: 0,
   misses: 0,
   bytesRead: 0,
@@ -5722,12 +5747,22 @@ function webdav(c) {
     res.writeHead(405), res.end();
   };
 }
-async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => openStore(tokens, globalThis.fetch, signal), drainMs = DRAIN_MS) {
+async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => openStore(tokens, globalThis.fetch, signal), drainMs = DRAIN_MS, lookupMs) {
   let spoolDir = join7(state, "spool");
   await mkdir4(spoolDir, { recursive: !0 });
-  let latest = () => read(token).catch(() => {
-    return;
-  }), tokens = async () => {
+  let held, latest = async () => {
+    let file = await read(token).catch(() => {
+      return;
+    });
+    if (file?.state === "ready")
+      held = file;
+    return file;
+  }, readyWithin = async (waitMs) => {
+    let until = Date.now() + waitMs, file = await latest();
+    while (file?.state === "pending" && Date.now() < until)
+      await sleep3(200), file = await latest();
+    return file?.state === "ready" ? file : void 0;
+  }, tokens = async () => {
     let file = await latest();
     if (file?.state !== "ready")
       throw Error("no cache token yet");
@@ -5782,17 +5817,13 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     };
     return {
       stats,
-      async ready(waitMs = 0) {
-        let until = Date.now() + waitMs, file = await latest();
-        while (file?.state === "pending" && Date.now() < until)
-          await sleep3(200), file = await latest();
-        return file?.state === "ready" ? file : void 0;
-      },
+      ready: (waitMs = 0) => readyWithin(waitMs),
       async lookup(ms, f) {
         if (broken >= BREAK_AFTER)
           return;
+        let limit = new AbortController, timer = setTimeout(() => limit.abort(), ms);
         try {
-          let found = await f(storeOf(tokens, AbortSignal.timeout(ms)));
+          let found = await f(storeOf(tokens, limit.signal));
           return broken = 0, found;
         } catch (error) {
           if (stats.errors++, ++broken === BREAK_AFTER)
@@ -5800,8 +5831,16 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           else
             warn(`${kind} read failed`, "", error);
           return;
+        } finally {
+          clearTimeout(timer);
         }
       },
+      must: (f) => f(storeOf(async () => {
+        let file = await readyWithin(MUST_WAIT_MS) ?? held;
+        if (!file)
+          throw Error("no cache token");
+        return file;
+      }, drained.signal)),
       newFile,
       async spool(req, file = newFile()) {
         let f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
@@ -5828,7 +5867,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     };
   }, ctxs = { sccache: ctxOf("sccache"), docker: ctxOf("docker") }, handlers = {
     sccache: webdav(ctxs.sccache),
-    docker: registry2(ctxs.docker)
+    docker: registry2(ctxs.docker, lookupMs)
   }, servers = [], bound = { ...ports };
   for (let kind of ["sccache", "docker"]) {
     let c = ctxs[kind], server = createServer(async (req, res) => {

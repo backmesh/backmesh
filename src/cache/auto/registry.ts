@@ -6,17 +6,20 @@
 //
 // BuildKit fails a build whose imported manifest names a missing layer, and
 // waits on a registry that doesn't answer (experiments/docker-cache), so a
-// lookup answers within LOOKUP_MS or misses, and a manifest is served only
-// when the blobs it names are all under its ref. A blob goes up as soon as
-// it's written; the job's manifests and gates go last, after its blobs, and
-// a manifest only when all its blobs landed. An export's existence check
+// lookup answers its headers within LOOKUP_MS or misses, and a manifest is
+// served only when the blobs it names are all under its ref. Once served,
+// its blobs are read past the break, with the store's retries, as a miss
+// would fail the build. A blob goes up as soon as it's written; the job's
+// manifests and gates go last, after its blobs, and a manifest only when
+// all its blobs landed or were found under own. An export's existence check
 // (HEAD) counts own's blobs only, so own's manifests never need another
 // ref's.
 //
 // The gate, per tag: `GET /backmesh/build/<tag>` says `warm`, `cold` or
 // `off` before a build, and `POST /backmesh/build/<tag>?ms=<n>` reports its
 // time after. A warm build not 20% faster than the tag's last cold one turns
-// the tag off for 7 days.
+// the tag off for 7 days. Only a tag's first build in a job counts: a second
+// may differ, as by its build args.
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
@@ -65,22 +68,32 @@ const refs = (file: ReadyFile | undefined, ownOnly = false) =>
       ]
     : [];
 
-export function registry(c: Ctx): RequestListener {
-  // The job's blobs by digest: their spool file until uploaded, and
-  // whether the upload failed.
+export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
+  // The job's blobs by digest, and own's an export found: their spool file
+  // until uploaded, and whether the upload failed.
   const blobs = new Map<string, { file?: string; failed?: boolean }>();
+  // The blobs of the manifests served from the bucket, by digest: the ref
+  // they're under.
+  const served = new Map<string, string>();
   // The job's manifests by tag and digest, and gates by tag, to go last.
   const manifests = new Map<string, Buffer>();
   const gates = new Map<string, Gate>();
-  // Each tag's build this job: whether its import found a manifest.
-  const builds = new Map<string, 'warm' | 'cold'>();
+  // Each tag's build this job: whether its import found a manifest, or
+  // `again` once it's counted or another started.
+  const builds = new Map<string, 'warm' | 'cold' | 'again'>();
   const uploads = new Map<string, string>();
 
   c.last(async () => {
+    const own = (await c.ready())?.prefixes.own;
+    // Uploaded, or found under own by an export or an import.
+    const landed = (d?: string) => {
+      const b = d && blobs.get(d);
+      return b ? !b.failed && !b.file : !!d && served.get(d) === own;
+    };
     for (const [tag, body] of manifests) {
       const m = JSON.parse(body.toString()) as Manifest;
-      const all = [m.config, ...(m.layers ?? [])].map((d) => d?.digest);
-      if (all.some((d) => !d || blobs.get(d)?.failed)) continue;
+      if (![m.config, ...(m.layers ?? [])].every((d) => landed(d?.digest)))
+        continue;
       const file = c.newFile();
       await writeFile(file, body);
       c.upload(`${DIR}manifests/${name(tag)}`, file, body.length);
@@ -111,6 +124,7 @@ export function registry(c: Ctx): RequestListener {
         (d) => !d || !listed.has(`${r}${DIR}blobs/${name(d.digest)}`),
       );
       if (gone.length) continue;
+      for (const d of [m.config!, ...(m.layers ?? [])]) served.set(d.digest, r);
       const written = Date.parse(found.res.headers.get('last-modified') ?? '');
       if (r === file?.prefixes.own && Date.now() - written > RENEW_MS)
         manifests.set(ref, body);
@@ -128,9 +142,12 @@ export function registry(c: Ctx): RequestListener {
         ref,
         c
           .ready(MANIFEST_WAIT_MS)
-          .then((file) =>
-            c.lookup(LOOKUP_MS, (s) => lookManifest(s, file, ref)),
-          ),
+          .then((file) => c.lookup(lookupMs, (s) => lookManifest(s, file, ref)))
+          .then((body) => {
+            // BuildKit reads it again by digest.
+            if (body) fetched.set(sha(body), Promise.resolve(body));
+            return body;
+          }),
       );
     return fetched.get(ref)!;
   }
@@ -138,7 +155,7 @@ export function registry(c: Ctx): RequestListener {
     const mine = gates.get(tag);
     if (mine) return mine;
     const file = await c.ready();
-    const found = await c.lookup(LOOKUP_MS, async (s) => {
+    const found = await c.lookup(lookupMs, async (s) => {
       const f = await find(s, refs(file), `${DIR}gate/${tag}.json`);
       return f && ((await f.res.json()) as Gate);
     });
@@ -168,12 +185,13 @@ export function registry(c: Ctx): RequestListener {
         if (was === 'cold') gates.set(tag, { cold: ms });
         else if (was === 'warm' && gate.cold && ms > 0.8 * gate.cold)
           gates.set(tag, { off: Date.now() + OFF_MS });
+        if (was) builds.set(tag, 'again');
         return end(res, 204);
       }
       let state: 'off' | 'warm' | 'cold' = 'off';
       if (!gate.off || gate.off < Date.now())
         state = (await getManifest(tag)) ? 'warm' : 'cold';
-      if (state !== 'off') builds.set(tag, state);
+      if (state !== 'off') builds.set(tag, builds.has(tag) ? 'again' : state);
       res.writeHead(200, { 'content-type': 'text/plain' });
       return res.end(state);
     }
@@ -194,14 +212,25 @@ export function registry(c: Ctx): RequestListener {
       // An export's check before its upload counts own's copy only, and
       // not one written over RENEW_MS ago, which the export then writes
       // again: the sweep's 7 days run from a blob's last use.
-      const file = await c.ready();
-      let found = (
-        await c.lookup(LOOKUP_MS, (s) =>
-          find(s, refs(file, head), `${DIR}blobs/${name(digest)}`),
-        )
-      )?.res;
-      const at = Date.parse(found?.headers.get('last-modified') ?? '');
-      if (head && found && Date.now() - at > RENEW_MS) {
+      const key = `${DIR}blobs/${name(digest)}`;
+      const at = served.get(digest);
+      let found: Response | undefined;
+      if (!head && at)
+        try {
+          found = await c.must((s) => s.get(`${at}${key}`));
+        } catch (error) {
+          c.stats.errors++;
+          c.warn('docker blob read failed', digest, error);
+          return end(res, 502);
+        }
+      else {
+        const file = await c.ready();
+        found = (
+          await c.lookup(lookupMs, (s) => find(s, refs(file, head), key))
+        )?.res;
+      }
+      const written = Date.parse(found?.headers.get('last-modified') ?? '');
+      if (head && found && Date.now() - written > RENEW_MS) {
         await found.body?.cancel();
         found = undefined;
       }
@@ -209,6 +238,8 @@ export function registry(c: Ctx): RequestListener {
         c.stats.misses++;
         return end(res, 404);
       }
+      // Own has it: the export uploads it no more.
+      if (head && !blobs.has(digest)) blobs.set(digest, {});
       c.stats.hits++;
       const size = found.headers.get('content-length');
       res.writeHead(200, {

@@ -238,7 +238,7 @@ export async function sweepBuckets(
             if (r.status === 'fulfilled') return void deleted++;
             failed++;
             // The entry's directory, its slash kept.
-            if (first(batch[n]!))
+            if (batch[n]!.endsWith('/manifest.json'))
               kept.push(batch[n]!.slice(0, 1 - '/manifest.json'.length));
           });
         }
