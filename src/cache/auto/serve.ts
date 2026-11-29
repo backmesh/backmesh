@@ -32,7 +32,9 @@ import { openStore, read, type Store } from '../store.js';
 export const PORTS = { sccache: 4230 };
 const UPLOADS = 8;
 const DRAIN_MS = 240_000;
-// A read past this is a miss: a stalled one would hold rustc.
+// A read past this is a miss: a stalled one would hold rustc. A store
+// that's slow but answers within it costs a compile up to this much on each
+// read, as only failed or stalled reads count towards the break.
 const READ_MS = 10_000;
 // After this many reads in a row fail or stall, the job reads no more.
 const BREAK_AFTER = 5;
@@ -86,6 +88,8 @@ export interface Ctx {
   spool(
     req: IncomingMessage,
   ): Promise<{ file: string; size: number } | undefined>;
+  // Writes `body` to `key` under own again, uncounted, if the disk has room.
+  renew(key: string, body: Buffer): Promise<void>;
   // Queues `file` for `key` under own, and removes it once done.
   upload(
     key: string,
@@ -114,11 +118,11 @@ function webdav(c: Ctx): RequestListener {
   // The job's writes by path: their size, and their spool file until the
   // upload is done. It also answers OpenDAL's read-back (PROPFIND).
   const written = new Map<string, { size: number; file?: string }>();
-  // sccache's startup check, `.sccache_check`, answered here: sccache fails
-  // the build when its server's start waits on a slow store.
+  // sccache's startup check, `.sccache_check`, answered here, a miss
+  // before its write: sccache reads it, then writes it, and fails the build
+  // when its server's start waits on a slow store.
   const checks = new Map<string, Buffer>();
   async function get(path: string, head: boolean) {
-    if (checks.has(path)) return checks.get(path);
     const mine = written.get(path)?.file;
     const data = mine && (await readFile(mine).catch(() => undefined));
     if (data) return data;
@@ -139,11 +143,8 @@ function webdav(c: Ctx): RequestListener {
       }
       const body = Buffer.from(await found.res.arrayBuffer());
       const at = Date.parse(found.res.headers.get('last-modified') ?? '');
-      if (found.ref === own && Date.now() - at > RENEW_MS) {
-        const renew = c.newFile();
-        await writeFile(renew, body);
-        c.upload(key, renew, body.length);
-      }
+      if (found.ref === own && Date.now() - at > RENEW_MS)
+        await c.renew(key, body);
       return body;
     });
   }
@@ -151,6 +152,12 @@ function webdav(c: Ctx): RequestListener {
     const path = decodeURIComponent(new URL(req.url!, 'http://x').pathname)
       .replace(/^\/+/, '')
       .replace(/\.\./g, '');
+    const check = path.endsWith('.sccache_check');
+    if (check && (req.method === 'GET' || req.method === 'HEAD')) {
+      const data = checks.get(path);
+      res.writeHead(data ? 200 : 404);
+      return res.end(req.method === 'HEAD' ? undefined : data);
+    }
     if (req.method === 'GET' || req.method === 'HEAD') {
       const data = await get(path, req.method === 'HEAD');
       if (data) {
@@ -165,7 +172,7 @@ function webdav(c: Ctx): RequestListener {
       return res.end();
     }
     if (req.method === 'PUT') {
-      if (path.endsWith('.sccache_check')) {
+      if (check) {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk as Buffer);
         checks.set(path, Buffer.concat(chunks));
@@ -242,6 +249,7 @@ export async function serve(
   };
   const queue: (() => Promise<void>)[] = [];
   let seq = 0;
+  const newFile = () => join(spoolDir, String(seq++));
   // Reads failed or stalled in a row, across the kinds.
   let broken = 0;
   let stopping = false;
@@ -280,7 +288,12 @@ export async function serve(
     const stats = newStats();
     // An upload waits for a pending token while the job runs; a token
     // that's off, a ref with no own prefix, or the drain's end drops it.
-    const send = async (key: string, file: string, size: number) => {
+    const send = async (
+      key: string,
+      file: string,
+      size: number,
+      count: boolean,
+    ) => {
       let f = await latest();
       while (f?.state === 'pending' && !stopping) {
         await sleep(200);
@@ -295,9 +308,39 @@ export async function serve(
         `${own}${key}`,
         await openAsBlob(file),
       );
-      stats.writes++;
-      stats.bytesWritten += size;
+      if (count) {
+        stats.writes++;
+        stats.bytesWritten += size;
+      }
       return true;
+    };
+    const queueUpload = (
+      key: string,
+      file: string,
+      size: number,
+      count: boolean,
+      done?: (ok: boolean) => void,
+    ) => {
+      queue.push(async () => {
+        let ok = false;
+        try {
+          ok = await send(key, file, size, count);
+        } catch (error) {
+          stats.errors++;
+          if (count) stats.dropped++;
+          warn(`${kind} upload failed`, key, error);
+        } finally {
+          // Reads go to the store before the file goes.
+          done?.(ok);
+          await rm(file, { force: true });
+          void note(kind, stats);
+        }
+      });
+      pump();
+    };
+    const roomFor = async (size: number) => {
+      const { bavail, bsize } = await statfs(spoolDir);
+      return bavail * bsize - size >= FREE_MIN;
     };
     return {
       stats,
@@ -328,15 +371,14 @@ export async function serve(
           return undefined;
         }
       },
-      newFile: () => join(spoolDir, String(seq++)),
+      newFile,
       async spool(req) {
-        const file = join(spoolDir, String(seq++));
+        const file = newFile();
         const f = await latest();
         const writable =
           f?.state === 'pending' || !!(f?.state === 'ready' && f.prefixes.own);
-        const { bavail, bsize } = await statfs(spoolDir);
         const length = Number(req.headers['content-length'] ?? 0);
-        if (!writable || bavail * bsize - length < FREE_MIN) {
+        if (!writable || !(await roomFor(length))) {
           req.resume();
           await new Promise((r) => req.once('end', r).once('error', r));
           await rm(file, { force: true });
@@ -351,24 +393,14 @@ export async function serve(
         }
         return { file, size: (await stat(file)).size };
       },
-      upload(key, file, size, done) {
-        queue.push(async () => {
-          let ok = false;
-          try {
-            ok = await send(key, file, size);
-          } catch (error) {
-            stats.errors++;
-            stats.dropped++;
-            warn(`${kind} upload failed`, key, error);
-          } finally {
-            // Reads go to the store before the file goes.
-            done?.(ok);
-            await rm(file, { force: true });
-            void note(kind, stats);
-          }
-        });
-        pump();
+      async renew(key, body) {
+        if (!(await roomFor(body.length))) return;
+        const file = newFile();
+        await writeFile(file, body);
+        queueUpload(key, file, body.length, false);
       },
+      upload: (key, file, size, done) =>
+        queueUpload(key, file, size, true, done),
       warn,
     };
   };
