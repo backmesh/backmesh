@@ -217,7 +217,8 @@ export interface UpgradeOptions {
 
 // The oldest anycloud a move starts from: backmesh v0.5.7's, so a v0.5.7
 // install still upgrades in one hop (`api upgrade` skips releases). The
-// pinned release's own previous (ANYCLOUD_PREVIOUS_VERSION) is v0.7.2's.
+// pinned release's own previous (ANYCLOUD_PREVIOUS_VERSION), 0.1.85, is no
+// backmesh release's; v0.7.2's 0.1.84 is past the window, so its move pauses.
 export const OLDEST = '0.1.80';
 
 // From a move past the API's window until each org's listener rolls, the
