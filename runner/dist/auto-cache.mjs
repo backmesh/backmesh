@@ -5444,13 +5444,13 @@ async function save(tokenPath, state, work, env = process.env) {
 }
 
 // src/cache/auto/serve.ts
-import { createWriteStream as createWriteStream2, openAsBlob as openAsBlob2 } from "node:fs";
+import { createWriteStream, openAsBlob as openAsBlob2 } from "node:fs";
 import {
   mkdir as mkdir4,
   readFile as readFile6,
   rename as rename2,
   rm as rm5,
-  stat as stat3,
+  stat as stat2,
   statfs,
   writeFile as writeFile6
 } from "node:fs/promises";
@@ -5463,15 +5463,15 @@ import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/cache/auto/registry.ts
 import { createHash as createHash4, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { rm as rm4, stat as stat2, writeFile as writeFile5 } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { open as open2, rm as rm4, writeFile as writeFile5 } from "node:fs/promises";
 import { Readable as Readable2 } from "node:stream";
 import { pipeline as pipeline2 } from "node:stream/promises";
-var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, IDLE_MS = 60000, RESUMES = 3, PREFETCHES = 4, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
+var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, IDLE_MS = 60000, RESUMES = 3, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
   ...new Set((ownOnly ? [file.prefixes.own] : [file.prefixes.own, file.prefixes.base, file.prefixes.default]).filter((p) => !!p))
 ] : [];
-async function* readOn(first, again, size, idleMs) {
-  let res = first, got = 0;
+async function* readOn(first, again, size, idleMs, got = 0) {
+  let res = first;
   for (let tries = 0;; ) {
     let reader = res.body.getReader(), timer;
     try {
@@ -5497,52 +5497,109 @@ async function* readOn(first, again, size, idleMs) {
         return;
       });
     }
-    if (res = await again(got), got && res.status !== 206)
-      throw await res.body?.cancel(), Error(`read from ${got}: ${res.status}`);
+    res = await again(got);
   }
 }
 function registry2(c, limits = {}) {
-  let { lookupMs = LOOKUP_MS, idleMs = IDLE_MS } = limits, blobs = /* @__PURE__ */ new Map, served = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map, body = (ref, digest, res) => {
-    let size = res.headers.get("content-length"), key = `${ref}${DIR}blobs/${name(digest)}`;
-    return Readable2.from(readOn(res, (from) => c.must((s) => s.get(key, from)), size === null ? void 0 : Number(size), idleMs));
-  }, spooled = /* @__PURE__ */ new Map, waiting = [], prefetching = 0, next = () => {
-    while (prefetching < PREFETCHES && waiting.length)
-      waiting.shift()();
+  let { lookupMs = LOOKUP_MS, idleMs = IDLE_MS } = limits, blobs = /* @__PURE__ */ new Map, served = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map, blobFrom = async (ref, digest, from) => {
+    let res = await c.must((s) => s.get(`${ref}${DIR}blobs/${name(digest)}`, from)), start = /^bytes (\d+)-/.exec(res.headers.get("content-range") ?? "");
+    if (from && (res.status !== 206 || Number(start?.[1]) !== from))
+      throw await res.body?.cancel(), Error(`read from ${from}: ${res.status}`);
+    return res;
+  }, body = (ref, digest, res, from = 0) => {
+    let size = res.headers.get("content-length");
+    return Readable2.from(readOn(res, (at) => blobFrom(ref, digest, at), size === null ? void 0 : from + Number(size), idleMs, from));
+  }, spooled = /* @__PURE__ */ new Map, queued = [], prefetching = 0, asking = 0, reserved = 0, wakes = [], wake = () => wakes.splice(0).forEach((w) => w()), woken = () => new Promise((ok) => wakes.push(ok)), next = () => {
+    while (!prefetching && !asking && queued.length)
+      run(queued.shift());
+  }, ask = async (f) => {
+    asking++;
+    try {
+      return await f();
+    } finally {
+      asking--, wake(), next();
+    }
   };
-  async function fetchBlob(digest, ref) {
-    if (!await c.room(0))
+  async function fetchBlob(s) {
+    let { digest } = s;
+    if (!await c.room(reserved))
       return;
-    let res = await c.must((s) => s.get(`${ref}${DIR}blobs/${name(digest)}`));
-    if (!await c.room(Number(res.headers.get("content-length") ?? 0))) {
+    let res = await blobFrom(s.ref, digest, 0), length = res.headers.get("content-length");
+    if (length !== null)
+      s.size = Number(length);
+    let left = s.size ?? 0;
+    if (!await c.room(reserved + left)) {
       await res.body?.cancel();
       return;
     }
+    reserved += left;
     let file = c.newFile(), hash = createHash4("sha256");
     try {
-      if (await pipeline2(body(ref, digest, res), async function* (chunks) {
-        for await (let chunk of chunks)
-          hash.update(chunk), yield chunk;
-      }, createWriteStream(file)), `sha256:${hash.digest("hex")}` !== digest)
+      let out = await open2(file, "w");
+      s.path = file, wake();
+      try {
+        for await (let chunk of body(s.ref, digest, res)) {
+          while (!s.asked && asking)
+            await woken();
+          hash.update(chunk), await out.write(chunk), s.written += chunk.length;
+          let n = Math.min(left, chunk.length);
+          left -= n, reserved -= n, wake();
+        }
+        s.whole = !0;
+      } finally {
+        await out.close();
+      }
+      if (`sha256:${hash.digest("hex")}` !== digest)
         throw Error("digest mismatch");
-      return file;
     } catch (error) {
       throw await rm4(file, { force: !0 }), error;
+    } finally {
+      reserved -= left;
     }
+  }
+  function run(s) {
+    if (s.started)
+      return;
+    if (s.started = !0, s.asked)
+      asking++;
+    else
+      prefetching++;
+    fetchBlob(s).catch((error) => {
+      c.stats.errors++, c.warn("docker blob prefetch failed", s.digest, error);
+    }).finally(() => {
+      if (s.ended = !0, s.asked)
+        asking--;
+      else
+        prefetching--;
+      wake(), next();
+    });
   }
   function prefetch(digest, ref) {
     if (spooled.has(digest))
       return;
-    let go, started = !1, start = () => {
-      if (started)
-        return;
-      started = !0, prefetching++, go();
-    }, file = new Promise((ok) => go = ok).then(() => fetchBlob(digest, ref)).catch((error) => {
-      c.stats.errors++, c.warn("docker blob prefetch failed", digest, error);
+    let s = { digest, ref, written: 0 };
+    spooled.set(digest, s), queued.push(s), next();
+  }
+  function askFor(s) {
+    if (s.asked)
       return;
-    }).finally(() => {
-      prefetching--, next();
-    });
-    spooled.set(digest, { file, start }), waiting.push(start), next();
+    if (s.asked = !0, s.started && !s.ended)
+      prefetching--, asking++, wake();
+    else
+      run(s);
+  }
+  async function* tail(s, from) {
+    for (let at = 0;; )
+      if (at < s.written) {
+        let buf = Buffer.alloc(Math.min(s.written - at, 1048576)), { bytesRead } = await from.read(buf, 0, buf.length, at);
+        at += bytesRead, yield buf.subarray(0, bytesRead);
+      } else if (s.whole)
+        return;
+      else if (s.ended) {
+        let res = await blobFrom(s.ref, s.digest, at);
+        return yield* body(s.ref, s.digest, res, at);
+      } else
+        await woken();
   }
   c.last(async () => {
     let own = (await c.ready())?.prefixes.own, landed = (d) => {
@@ -5636,44 +5693,55 @@ function registry2(c, limits = {}) {
           return res.end();
         return await pipeline2(createReadStream(mine.file), res);
       }
-      let key = `${DIR}blobs/${name(digest)}`, at = served.get(digest), found, ref = at;
-      if (!head && at) {
-        let prefetched = spooled.get(digest);
-        prefetched?.start();
-        let file = await prefetched?.file;
-        if (file) {
-          let { size } = await stat2(file);
-          return c.stats.hits++, c.stats.bytesRead += size, res.writeHead(200, {
-            "docker-content-digest": digest,
-            "content-type": "application/octet-stream",
-            "content-length": size
-          }), await pipeline2(createReadStream(file), res);
+      let get = async () => {
+        let key = `${DIR}blobs/${name(digest)}`, at = served.get(digest), found, ref = at;
+        if (!head && at) {
+          let s = spooled.get(digest);
+          if (s)
+            askFor(s);
+          while (s && !s.path && !s.ended)
+            await woken();
+          let from = s?.path ? await open2(s.path).catch(() => {
+            return;
+          }) : void 0;
+          if (s && from)
+            try {
+              let size = s.whole ? s.written : s.size;
+              return c.stats.hits++, c.stats.bytesRead += size ?? 0, res.writeHead(200, {
+                "docker-content-digest": digest,
+                "content-type": "application/octet-stream",
+                ...size !== void 0 && { "content-length": size }
+              }), await pipeline2(Readable2.from(tail(s, from)), res);
+            } finally {
+              await from.close();
+            }
+          try {
+            found = await c.must((s) => s.get(`${at}${key}`));
+          } catch (error) {
+            return c.stats.errors++, c.warn("docker blob read failed", digest, error), end(res, 502);
+          }
+        } else {
+          let file = await c.ready(), look = await c.lookup(lookupMs, (s) => find(s, refs(file, head), key));
+          found = look?.res, ref = look?.ref;
         }
-        try {
-          found = await c.must((s) => s.get(`${at}${key}`));
-        } catch (error) {
-          return c.stats.errors++, c.warn("docker blob read failed", digest, error), end(res, 502);
-        }
-      } else {
-        let file = await c.ready(), look = await c.lookup(lookupMs, (s) => find(s, refs(file, head), key));
-        found = look?.res, ref = look?.ref;
-      }
-      let written = Date.parse(found?.headers.get("last-modified") ?? "");
-      if (head && found && Date.now() - written > RENEW_MS)
-        await found.body?.cancel(), found = void 0;
-      if (!found)
-        return c.stats.misses++, end(res, 404);
-      if (head && !blobs.has(digest))
-        blobs.set(digest, {});
-      c.stats.hits++;
-      let size = found.headers.get("content-length");
-      if (res.writeHead(200, {
-        "docker-content-digest": digest,
-        "content-type": "application/octet-stream",
-        ...size && { "content-length": size }
-      }), head)
-        return await found.body?.cancel(), res.end();
-      return c.stats.bytesRead += Number(size ?? 0), await pipeline2(body(ref, digest, found), res);
+        let written = Date.parse(found?.headers.get("last-modified") ?? "");
+        if (head && found && Date.now() - written > RENEW_MS)
+          await found.body?.cancel(), found = void 0;
+        if (!found)
+          return c.stats.misses++, end(res, 404);
+        if (head && !blobs.has(digest))
+          blobs.set(digest, {});
+        c.stats.hits++;
+        let size = found.headers.get("content-length");
+        if (res.writeHead(200, {
+          "docker-content-digest": digest,
+          "content-type": "application/octet-stream",
+          ...size && { "content-length": size }
+        }), head)
+          return await found.body?.cancel(), res.end();
+        return c.stats.bytesRead += Number(size ?? 0), await pipeline2(body(ref, digest, found), res);
+      };
+      return head ? await get() : await ask(get);
     }
     if (m = UPLOAD.exec(path)) {
       let repo = m[1], id = m[2];
@@ -5934,11 +6002,11 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           return;
         }
         try {
-          await pipeline3(req, createWriteStream2(file, { flags: "a" }));
+          await pipeline3(req, createWriteStream(file, { flags: "a" }));
         } catch (error) {
           throw await rm5(file, { force: !0 }), error;
         }
-        return { file, size: (await stat3(file)).size };
+        return { file, size: (await stat2(file)).size };
       },
       async renew(key, body) {
         if (!await roomFor(body.length))
