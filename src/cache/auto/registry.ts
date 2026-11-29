@@ -9,7 +9,10 @@
 // lookup answers its headers within LOOKUP_MS or misses, and a manifest is
 // served only when the blobs it names are all under its ref. Once served,
 // its blobs are read past the break, with the store's retries, as a miss
-// would fail the build. A blob goes up as soon as it's written; the job's
+// would fail the build: fetched to the spool at once, while the disk keeps
+// its floor, so a store that goes down later fails no build. A blob's body
+// that stalls for IDLE_MS or breaks is read on from where it stopped, so
+// BuildKit sees one stream. A blob goes up as soon as it's written; the job's
 // manifests and gates go last, after its blobs, and a manifest only when
 // all its blobs landed or were found under own. An export's existence check
 // (HEAD) counts own's blobs only, so own's manifests never need another
@@ -21,21 +24,27 @@
 // the tag off for 7 days. Only a tag's first build in a job counts: a second
 // may differ, as by its build args.
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { rm, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { rm, stat, writeFile } from 'node:fs/promises';
 import type { RequestListener, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 import type { ReadyFile } from '../format.js';
 import type { Store } from '../store.js';
-import { find, RENEW_MS, type Ctx } from './serve.js';
+import { find, RENEW_MS, type Ctx, type Limits } from './serve.js';
 
 const DIR = 'docker/';
 // A build's import reads its manifest first, once: a miss there makes the
 // whole build cold, so it waits this long for a pending token.
 const MANIFEST_WAIT_MS = 30_000;
 const LOOKUP_MS = 20_000;
+const IDLE_MS = 60_000;
+// Reads of a body in a row that stall or break before it's given up.
+const RESUMES = 3;
+// The served manifests' blobs fetched at once; a blob BuildKit asks for
+// starts at once.
+const PREFETCHES = 4;
 const OFF_MS = 7 * 24 * 3_600_000;
 const BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/;
 const UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/;
@@ -68,7 +77,54 @@ const refs = (file: ReadyFile | undefined, ownOnly = false) =>
       ]
     : [];
 
-export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
+// `first`'s body, then, after a read that stalls for `idleMs` or breaks
+// before `size` bytes, `again`'s from where it stopped.
+async function* readOn(
+  first: Response,
+  again: (from: number) => Promise<Response>,
+  size: number | undefined,
+  idleMs: number,
+): AsyncGenerator<Uint8Array> {
+  let res = first;
+  let got = 0;
+  for (let tries = 0; ;) {
+    const reader = res.body!.getReader();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      for (;;) {
+        const read = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, fail) => {
+            timer = setTimeout(
+              () => fail(new Error(`no data for ${idleMs} ms`)),
+              idleMs,
+            );
+          }),
+        ]);
+        clearTimeout(timer);
+        if (read.done) break;
+        got += read.value.length;
+        tries = 0;
+        yield read.value;
+      }
+      if (size === undefined || got >= size) return;
+      throw new Error(`ended at ${got} of ${size} bytes`);
+    } catch (error) {
+      if (++tries > RESUMES) throw error;
+    } finally {
+      clearTimeout(timer);
+      reader.cancel().catch(() => undefined);
+    }
+    res = await again(got);
+    if (got && res.status !== 206) {
+      await res.body?.cancel();
+      throw new Error(`read from ${got}: ${res.status}`);
+    }
+  }
+}
+
+export function registry(c: Ctx, limits: Limits = {}): RequestListener {
+  const { lookupMs = LOOKUP_MS, idleMs = IDLE_MS } = limits;
   // The job's blobs by digest, and own's an export found: their spool file
   // until uploaded, and whether the upload failed.
   const blobs = new Map<string, { file?: string; failed?: boolean }>();
@@ -82,6 +138,84 @@ export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
   // `again` once it's counted or another started.
   const builds = new Map<string, 'warm' | 'cold' | 'again'>();
   const uploads = new Map<string, string>();
+
+  // A blob's body read on past a stall or break, from `ref`.
+  const body = (ref: string, digest: string, res: Response) => {
+    const size = res.headers.get('content-length');
+    const key = `${ref}${DIR}blobs/${name(digest)}`;
+    return Readable.from(
+      readOn(
+        res,
+        (from) => c.must((s) => s.get(key, from)),
+        size === null ? undefined : Number(size),
+        idleMs,
+      ),
+    );
+  };
+  // The served manifests' blobs in the spool: the file, or undefined when
+  // it failed or the disk is short.
+  const spooled = new Map<
+    string,
+    { file: Promise<string | undefined>; start: () => void }
+  >();
+  const waiting: (() => void)[] = [];
+  let prefetching = 0;
+  const next = () => {
+    while (prefetching < PREFETCHES && waiting.length) waiting.shift()!();
+  };
+  async function fetchBlob(digest: string, ref: string) {
+    if (!(await c.room(0))) return undefined;
+    const res = await c.must((s) => s.get(`${ref}${DIR}blobs/${name(digest)}`));
+    if (!(await c.room(Number(res.headers.get('content-length') ?? 0)))) {
+      await res.body?.cancel();
+      return undefined;
+    }
+    const file = c.newFile();
+    const hash = createHash('sha256');
+    try {
+      await pipeline(
+        body(ref, digest, res),
+        async function* (chunks: AsyncIterable<Buffer>) {
+          for await (const chunk of chunks) {
+            hash.update(chunk);
+            yield chunk;
+          }
+        },
+        createWriteStream(file),
+      );
+      if (`sha256:${hash.digest('hex')}` !== digest)
+        throw new Error('digest mismatch');
+      return file;
+    } catch (error) {
+      await rm(file, { force: true });
+      throw error;
+    }
+  }
+  function prefetch(digest: string, ref: string) {
+    if (spooled.has(digest)) return;
+    let go!: () => void;
+    let started = false;
+    const start = () => {
+      if (started) return;
+      started = true;
+      prefetching++;
+      go();
+    };
+    const file = new Promise<void>((ok) => (go = ok))
+      .then(() => fetchBlob(digest, ref))
+      .catch((error: unknown) => {
+        c.stats.errors++;
+        c.warn('docker blob prefetch failed', digest, error);
+        return undefined;
+      })
+      .finally(() => {
+        prefetching--;
+        next();
+      });
+    spooled.set(digest, { file, start });
+    waiting.push(start);
+    next();
+  }
 
   c.last(async () => {
     const own = (await c.ready())?.prefixes.own;
@@ -124,7 +258,10 @@ export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
         (d) => !d || !listed.has(`${r}${DIR}blobs/${name(d.digest)}`),
       );
       if (gone.length) continue;
-      for (const d of [m.config!, ...(m.layers ?? [])]) served.set(d.digest, r);
+      for (const d of [m.config!, ...(m.layers ?? [])]) {
+        served.set(d.digest, r);
+        prefetch(d.digest, r);
+      }
       const written = Date.parse(found.res.headers.get('last-modified') ?? '');
       if (r === file?.prefixes.own && Date.now() - written > RENEW_MS)
         manifests.set(ref, body);
@@ -215,7 +352,22 @@ export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
       const key = `${DIR}blobs/${name(digest)}`;
       const at = served.get(digest);
       let found: Response | undefined;
-      if (!head && at)
+      let ref = at;
+      if (!head && at) {
+        const prefetched = spooled.get(digest);
+        prefetched?.start();
+        const file = await prefetched?.file;
+        if (file) {
+          const { size } = await stat(file);
+          c.stats.hits++;
+          c.stats.bytesRead += size;
+          res.writeHead(200, {
+            'docker-content-digest': digest,
+            'content-type': 'application/octet-stream',
+            'content-length': size,
+          });
+          return await pipeline(createReadStream(file), res);
+        }
         try {
           found = await c.must((s) => s.get(`${at}${key}`));
         } catch (error) {
@@ -223,11 +375,13 @@ export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
           c.warn('docker blob read failed', digest, error);
           return end(res, 502);
         }
-      else {
+      } else {
         const file = await c.ready();
-        found = (
-          await c.lookup(lookupMs, (s) => find(s, refs(file, head), key))
-        )?.res;
+        const look = await c.lookup(lookupMs, (s) =>
+          find(s, refs(file, head), key),
+        );
+        found = look?.res;
+        ref = look?.ref;
       }
       const written = Date.parse(found?.headers.get('last-modified') ?? '');
       if (head && found && Date.now() - written > RENEW_MS) {
@@ -252,7 +406,7 @@ export function registry(c: Ctx, lookupMs = LOOKUP_MS): RequestListener {
         return res.end();
       }
       c.stats.bytesRead += Number(size ?? 0);
-      return await pipeline(Readable.fromWeb(found.body as never), res);
+      return await pipeline(body(ref!, digest, found), res);
     }
 
     if ((m = UPLOAD.exec(path))) {

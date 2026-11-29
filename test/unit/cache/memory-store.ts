@@ -7,10 +7,12 @@ export function memoryStore() {
     async list(prefix) {
       return [...objects.keys()].filter((key) => key.startsWith(prefix));
     },
-    async get(key) {
+    async get(key, from) {
       const o = objects.get(key);
       if (!o) throw new Error(`GET ${key}: 404`);
-      return new Response(new Uint8Array(o));
+      return new Response(new Uint8Array(o.subarray(from ?? 0)), {
+        status: from ? 206 : 200,
+      });
     },
     async put(key, body) {
       objects.set(key, Buffer.from(await body.arrayBuffer()));

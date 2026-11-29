@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { serve } from '../../../src/cache/auto/serve.js';
+import { serve, type Limits } from '../../../src/cache/auto/serve.js';
 import { refPrefix, type ReadyFile } from '../../../src/cache/format.js';
 import type { Store } from '../../../src/cache/store.js';
 import { memoryStore } from './memory-store.js';
@@ -40,7 +40,7 @@ async function server(
   put?: Store['put'],
   get?: Store['get'],
   list?: Store['list'],
-  lookupMs?: number,
+  limits?: Limits,
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'bm-serve-'));
   dirs.push(dir);
@@ -61,10 +61,10 @@ async function server(
     { sccache: 0, docker: 0 },
     (tokens) => ({
       ...store,
-      get: async (key) => (await tokens(), store.get(key)),
+      get: async (key, from) => (await tokens(), store.get(key, from)),
     }),
     2_000,
-    lookupMs,
+    limits,
   );
   let closed = false;
   const close = async () => {
@@ -248,6 +248,21 @@ describe('the sccache server on a failing store', () => {
     expect([...s.objects.keys()]).toEqual([`${OWN}sccache/x`]);
     expect(s.objects.get(`${OWN}sccache/x`)?.toString()).toBe('mine');
   });
+
+  it('writes nothing again with the disk under its floor', async () => {
+    const old = new Date(Date.now() - 4 * 24 * 3_600_000).toUTCString();
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async () => new Response('mine', { headers: { 'last-modified': old } }),
+      undefined,
+      { freeMin: Number.MAX_SAFE_INTEGER },
+    );
+    expect(await (await fetch(s.url('x'))).text()).toBe('mine');
+    await s.close();
+    expect([...s.objects.keys()]).toEqual([]);
+  });
 });
 
 describe('the Docker registry', () => {
@@ -414,7 +429,7 @@ describe('the Docker registry', () => {
         );
       },
       undefined,
-      200,
+      { lookupMs: 200 },
     );
     const started = Date.now();
     const blob = await fetch(
@@ -451,6 +466,125 @@ describe('the Docker registry', () => {
       s.docker(`/v2/backmesh-cache/manifests/${digest}`),
     );
     expect(await again.text()).toBe(body);
+    await s.close();
+  });
+
+  it('reads a blob on from where its body stalled or broke, as one stream', async () => {
+    const a = 'stalls'.repeat(1_000);
+    const b = 'breaks'.repeat(1_000);
+    const sha = (d: string) =>
+      `sha256:${createHash('sha256').update(d).digest('hex')}`;
+    const [da, db] = [sha(a), sha(b)];
+    const froms: number[] = [];
+    const half = (
+      data: string,
+      end: (ctl: ReadableStreamDefaultController) => void,
+    ) =>
+      new ReadableStream({
+        start(ctl) {
+          ctl.enqueue(new TextEncoder().encode(data.slice(0, 500)));
+          end(ctl);
+        },
+      });
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key, from) => {
+        if (key === `${DEF}docker/manifests/c1`)
+          return new Response(manifestOf(da));
+        const data =
+          key === blobKey(DEF, da) ? a : key === blobKey(OWN, db) ? b : '';
+        if (!data) throw new Error(`GET ${key}: 404`);
+        const length = { 'content-length': String(data.length - (from ?? 0)) };
+        if (from) {
+          froms.push(from);
+          return new Response(data.slice(from), {
+            status: 206,
+            headers: length,
+          });
+        }
+        // A serves half, then stalls; B half, then its connection breaks.
+        return new Response(
+          half(
+            data,
+            (ctl) =>
+              data === b && setTimeout(() => ctl.error(new Error('reset')), 20),
+          ),
+          { headers: length },
+        );
+      },
+      undefined,
+      { idleMs: 100 },
+    );
+    s.objects.set(blobKey(DEF, da), Buffer.from(a));
+    expect(await (await fetch(s.docker('/backmesh/build/c1'))).text()).toBe(
+      'warm',
+    );
+    for (const [d, data] of [
+      [da, a],
+      [db, b],
+    ] as const)
+      expect(
+        await (await fetch(s.docker(`/v2/backmesh-cache/blobs/${d}`))).text(),
+      ).toBe(data);
+    expect(froms).toEqual([500, 500]);
+    await s.close();
+  });
+
+  it('serves a served manifest’s blobs from the spool once the store goes down', async () => {
+    const a = 'layer'.repeat(100);
+    const da = `sha256:${createHash('sha256').update(a).digest('hex')}`;
+    let down = false;
+    let gets = 0;
+    const s = await server('ready', undefined, undefined, async (key) => {
+      if (down) throw new Error(`GET ${key}: 503 down`);
+      if (key === `${DEF}docker/manifests/d1`)
+        return new Response(manifestOf(da));
+      if (key === blobKey(DEF, da)) return (gets++, new Response(a));
+      throw new Error(`GET ${key}: 404`);
+    });
+    s.objects.set(blobKey(DEF, da), Buffer.from(a));
+    expect(await (await fetch(s.docker('/backmesh/build/d1'))).text()).toBe(
+      'warm',
+    );
+    await settle();
+    down = true;
+    for (let i = 0; i < 2; i++)
+      expect(
+        await (await fetch(s.docker(`/v2/backmesh-cache/blobs/${da}`))).text(),
+      ).toBe(a);
+    expect(gets).toBe(1);
+    await s.close();
+  });
+
+  it('fetches no blob ahead with the disk under its floor, and streams it when asked', async () => {
+    const a = 'layer';
+    const da = `sha256:${createHash('sha256').update(a).digest('hex')}`;
+    let gets = 0;
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key) => {
+        if (key === `${DEF}docker/manifests/e1`)
+          return new Response(manifestOf(da));
+        if (key === blobKey(DEF, da)) return (gets++, new Response(a));
+        throw new Error(`GET ${key}: 404`);
+      },
+      undefined,
+      { freeMin: Number.MAX_SAFE_INTEGER },
+    );
+    s.objects.set(blobKey(DEF, da), Buffer.from(a));
+    expect(await (await fetch(s.docker('/backmesh/build/e1'))).text()).toBe(
+      'warm',
+    );
+    await settle();
+    expect(gets).toBe(0);
+    expect(
+      await (await fetch(s.docker(`/v2/backmesh-cache/blobs/${da}`))).text(),
+    ).toBe(a);
+    expect(gets).toBe(1);
     await s.close();
   });
 
