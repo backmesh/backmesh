@@ -39,7 +39,11 @@ setup() {
 printf '%s|' "$@" >>"$SCRATCH/calls"; echo >>"$SCRATCH/calls"
 while [[ ${1:-} == -* ]]; do shift 2; done
 args=" $* "
-if [[ $args == ' buildx inspect ' ]]; then printf 'Name: x\nDriver: %s\n' "${DRIVER:-docker}"; exit 0; fi
+if [[ $args == ' buildx inspect ' ]]; then
+  [[ -z ${INSPECT_FAILS:-} ]] || exit 1
+  printf 'Name: x\nDriver: %s\n' "${DRIVER:-docker}"; exit 0
+fi
+if [[ $args == ' info '* ]]; then [[ -z ${INFO_FAILS:-} ]] || exit 1; echo 'overlayfs io.containerd.snapshotter.v1 '; exit 0; fi
 if [[ $1 == inspect ]]; then
   arg=${*: -1}
   case $arg in
@@ -300,7 +304,7 @@ case_build_steps_aside() {
     passes build $args
   done
   for env in BUILDX_BUILDER=ci BACKMESH_AUTO_CACHE=false BACKMESH_AUTO_CACHE_DOCKER=false DOCKER_BUILDKIT=0 \
-    DOCKER_BUILDKIT=false CACHE=off DRIVER=docker-container; do
+    DOCKER_BUILDKIT=false CACHE=off DRIVER=docker-container INSPECT_FAILS=1; do
     (export "${env?}"; run build -t app .; passes build -t app .)
   done
   run build -t app . other
@@ -308,8 +312,17 @@ case_build_steps_aside() {
   echo 'overlay2 ' >"$scratch/state/docker-store"
   run build -t app .
   passes build -t app .
-  echo 'io.containerd.snapshotter.v1 ' >"$scratch/state/docker-store"
+  rm "$scratch/state/docker-store"
+  INFO_FAILS=1 run build -t app .
+  passes build -t app .
+  check 'and asks the daemon for its image store again next build' '[[ ! -e $scratch/state/docker-store ]]'
+  run build -t app .
+  check 'which it then keeps' 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|" && [[ -s $scratch/state/docker-store ]]'
+  # The server gone: no serving file, or one whose process died mid-job.
   rm "$scratch/state/serving"
+  run build -t app .
+  passes build -t app .
+  sh -c 'echo $$' >"$scratch/state/serving"
   run build -t app .
   passes build -t app .
 }

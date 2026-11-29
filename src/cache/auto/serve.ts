@@ -98,6 +98,8 @@ export interface Ctx {
     req: IncomingMessage,
     file?: string,
   ): Promise<{ file: string; size: number } | undefined>;
+  // Whether the spool can take `size` bytes and leave the disk's floor free.
+  room(size: number): Promise<boolean>;
   // Writes `body` to `key` under own again, uncounted, if the disk has room.
   renew(key: string, body: Buffer): Promise<void>;
   // Queues `file` for `key` under own, and removes it once done.
@@ -241,9 +243,15 @@ interface Serving {
   ports: Record<Kind, number>;
 }
 
+// The tests' limits: the registry's (registry.ts) and the disk's floor.
+export interface Limits {
+  lookupMs?: number;
+  idleMs?: number;
+  freeMin?: number;
+}
+
 // `token` is the token file, `state` the restorer's directory. `storeOf`
-// opens a store whose requests a signal ends; `lookupMs`, the registry's
-// lookups' limit, is the tests'.
+// opens a store whose requests a signal ends.
 export async function serve(
   token: string,
   state: string,
@@ -251,8 +259,9 @@ export async function serve(
   storeOf = (tokens: () => Promise<ReadyFile>, signal?: AbortSignal): Store =>
     openStore(tokens, globalThis.fetch, signal),
   drainMs = DRAIN_MS,
-  lookupMs?: number,
+  limits: Limits = {},
 ): Promise<Serving> {
+  const { freeMin = FREE_MIN } = limits;
   const spoolDir = join(state, 'spool');
   await mkdir(spoolDir, { recursive: true });
   // The last ready token file, for `must`.
@@ -370,7 +379,7 @@ export async function serve(
     };
     const roomFor = async (size: number) => {
       const { bavail, bsize } = await statfs(spoolDir);
-      return bavail * bsize - size >= FREE_MIN;
+      return bavail * bsize - size >= freeMin;
     };
     return {
       stats,
@@ -406,6 +415,7 @@ export async function serve(
           }, drained.signal),
         ),
       newFile,
+      room: roomFor,
       async spool(req, file = newFile()) {
         const f = await latest();
         const writable =
@@ -442,7 +452,7 @@ export async function serve(
   const ctxs = { sccache: ctxOf('sccache'), docker: ctxOf('docker') };
   const handlers = {
     sccache: webdav(ctxs.sccache),
-    docker: registry(ctxs.docker, lookupMs),
+    docker: registry(ctxs.docker, limits),
   };
   const servers: Server[] = [];
   const bound = { ...ports };

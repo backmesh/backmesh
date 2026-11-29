@@ -164,7 +164,7 @@ targets_cmd() {
 # BACKMESH_AUTO_CACHE_DOCKER=false, arguments it can't read, or a Dockerfile
 # that copies its whole context, .git included, before its first RUN.
 build_cmd() {
-  local state=${BACKMESH_AUTO_STATE:-} pid arg n i file='' target='' args=() context nocache='' tag cache from=() start status
+  local state=${BACKMESH_AUTO_STATE:-} pid arg n i file='' target='' args=() context nocache='' tag cache from=() start status store
   if [[ $1 == build ]]; then shift; else shift 2; fi
   case ${DOCKER_BUILDKIT:-1} in 0 | f | F | false | FALSE | False) return 0 ;; esac
   (($#)) && [[ -n $state && ${BACKMESH_AUTO_CACHE:-} != false && ${BACKMESH_AUTO_CACHE_DOCKER:-} != false \
@@ -193,11 +193,16 @@ build_cmd() {
   ((${#args[@]} == 1)) || return 0
   context=${args[0]}
   file=${file:-$context/Dockerfile}
-  [[ -f $state/docker-store ]] || query info --format '{{range .DriverStatus}}{{index . 1}} {{end}}' >"$state/docker-store" 2>/dev/null
+  # The daemon's image store, once a job; a daemon that doesn't answer in
+  # 10 s steps it aside, and is asked again next build.
+  if [[ ! -f $state/docker-store ]]; then
+    store=$(timeout 10 "$real" info --format '{{range .DriverStatus}}{{index . 1}} {{end}}' </dev/null 2>/dev/null) || return 0
+    printf '%s\n' "$store" >"$state/docker-store"
+  fi
   [[ $(cat "$state/docker-store" 2>/dev/null) == *io.containerd.snapshotter* ]] || return 0
   # The current builder, which setup-buildx-action changes mid-job: another
   # driver's runs in a container that can't reach the loopback server.
-  [[ $(query buildx inspect 2>/dev/null | awk '$1 == "Driver:" { print $2; exit }') == docker ]] || return 0
+  [[ $(timeout 10 "$real" buildx inspect </dev/null 2>/dev/null | awk '$1 == "Driver:" { print $2; exit }') == docker ]] || return 0
   whole_context "$file" "$context" "$target" && return 0
   # One cache image a build: the job, the directory, the Dockerfile and target.
   tag=$(printf '%s\n' "${GITHUB_JOB-}" "$PWD" "$file" "$target" | sha256sum | cut -c1-32)

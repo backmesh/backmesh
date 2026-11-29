@@ -174,7 +174,8 @@ EOF
 # cargo's rustc-wrapper: rustc itself while the automatic caches' server
 # isn't serving; through sccache once it is, on a token whose bucket can't
 # be reached, so every read fails and sccache's startup check doesn't wait
-# on it; and rustc itself again with BACKMESH_AUTO_CACHE_SCCACHE=false.
+# on it; and rustc itself again with BACKMESH_AUTO_CACHE_SCCACHE=false, and
+# once the server dies mid-job.
 # shellcheck disable=SC2016 # in the image
 docker run --rm -i --entrypoint sh "$image" \
   -c 'cat >/tmp/step.sh && exec bash --noprofile --norc -e -o pipefail /tmp/step.sh' <<'EOF' || fail "the rustc wrapper and sccache"
@@ -192,6 +193,10 @@ cargo clean -q && cargo build -q && (($(requests) > 0))
 before=$(requests)
 cargo clean -q && BACKMESH_AUTO_CACHE_SCCACHE=false cargo build -q && (($(requests) == before))
 kill -TERM "$server" && wait "$server"
+node /usr/local/lib/backmesh/auto-cache.mjs serve /tmp/token "$BACKMESH_AUTO_STATE" & server=$!
+for _ in $(seq 50); do [[ -f $BACKMESH_AUTO_STATE/serving ]] && break; sleep 0.1; done
+kill -KILL "$server" && ! wait "$server"
+cargo clean -q && cargo build -q && (($(requests) == before))
 echo 'rustc wrapper: passed'
 EOF
 
