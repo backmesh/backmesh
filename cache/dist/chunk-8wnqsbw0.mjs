@@ -266,8 +266,9 @@ function openStore(tokens, fetch = globalThis.fetch, signal) {
       }
       return keys;
     },
-    async get(key) {
-      return (await send("GET", key)).res;
+    async get(key, from) {
+      let init = from ? { headers: { range: `bytes=${from}-` } } : {};
+      return (await send("GET", key, init)).res;
     },
     async put(key, body) {
       let headers = {

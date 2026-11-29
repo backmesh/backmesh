@@ -20,7 +20,8 @@ import {
 
 export interface Store {
   list(prefix: string): Promise<string[]>;
-  get(key: string): Promise<Response>;
+  // From byte `from` on, a 206, when it's given.
+  get(key: string, from?: number): Promise<Response>;
   put(key: string, body: Blob): Promise<void>;
 }
 export type Tokens = () => Promise<ReadyFile>;
@@ -218,8 +219,9 @@ export function openStore(
       }
       return keys;
     },
-    async get(key) {
-      return (await send('GET', key)).res;
+    async get(key, from) {
+      const init = from ? { headers: { range: `bytes=${from}-` } } : {};
+      return (await send('GET', key, init)).res;
     },
     async put(key, body) {
       // Azure's blob type; S3 and GCS ignore it.
