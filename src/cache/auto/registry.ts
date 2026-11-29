@@ -9,8 +9,9 @@
 // lookup answers its headers within LOOKUP_MS or misses, and a manifest is
 // served only when the blobs it names are all under its ref. Once served,
 // its blobs are read past the break, with the store's retries, as a miss
-// would fail the build: fetched to the spool at once, while the disk keeps
-// its floor, so a store that goes down later fails no build. A blob's body
+// would fail the build: fetched to the spool in the background, while the
+// disk keeps its floor, so a store that goes down later fails no build; one
+// asked for mid-fetch streams from the spool as it's written. A blob's body
 // that stalls for IDLE_MS or breaks is read on from where it stopped, so
 // BuildKit sees one stream. A blob goes up as soon as it's written; the job's
 // manifests and gates go last, after its blobs, and a manifest only when
@@ -24,8 +25,8 @@
 // the tag off for 7 days. Only a tag's first build in a job counts: a second
 // may differ, as by its build args.
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { open, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import type { RequestListener, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -42,9 +43,6 @@ const LOOKUP_MS = 20_000;
 const IDLE_MS = 60_000;
 // Reads of a body in a row that stall or break before it's given up.
 const RESUMES = 3;
-// The served manifests' blobs fetched at once; a blob BuildKit asks for
-// starts at once.
-const PREFETCHES = 4;
 const OFF_MS = 7 * 24 * 3_600_000;
 const BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/;
 const UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/;
@@ -77,16 +75,16 @@ const refs = (file: ReadyFile | undefined, ownOnly = false) =>
       ]
     : [];
 
-// `first`'s body, then, after a read that stalls for `idleMs` or breaks
-// before `size` bytes, `again`'s from where it stopped.
+// `first`'s body from byte `got`, then, after a read that stalls for
+// `idleMs` or breaks before `size` bytes, `again`'s from where it stopped.
 async function* readOn(
   first: Response,
   again: (from: number) => Promise<Response>,
   size: number | undefined,
   idleMs: number,
+  got = 0,
 ): AsyncGenerator<Uint8Array> {
   let res = first;
-  let got = 0;
   for (let tries = 0; ;) {
     const reader = res.body!.getReader();
     let timer: NodeJS.Timeout | undefined;
@@ -116,10 +114,6 @@ async function* readOn(
       reader.cancel().catch(() => undefined);
     }
     res = await again(got);
-    if (got && res.status !== 206) {
-      await res.body?.cancel();
-      throw new Error(`read from ${got}: ${res.status}`);
-    }
   }
 }
 
@@ -139,82 +133,165 @@ export function registry(c: Ctx, limits: Limits = {}): RequestListener {
   const builds = new Map<string, 'warm' | 'cold' | 'again'>();
   const uploads = new Map<string, string>();
 
-  // A blob's body read on past a stall or break, from `ref`.
-  const body = (ref: string, digest: string, res: Response) => {
+  // A blob from byte `from` on, which a resumed read must start at.
+  const blobFrom = async (ref: string, digest: string, from: number) => {
+    const res = await c.must((s) =>
+      s.get(`${ref}${DIR}blobs/${name(digest)}`, from),
+    );
+    const start = /^bytes (\d+)-/.exec(res.headers.get('content-range') ?? '');
+    if (from && (res.status !== 206 || Number(start?.[1]) !== from)) {
+      await res.body?.cancel();
+      throw new Error(`read from ${from}: ${res.status}`);
+    }
+    return res;
+  };
+  // A blob's body from byte `from`, read on past a stall or break, from
+  // `ref`.
+  const body = (ref: string, digest: string, res: Response, from = 0) => {
     const size = res.headers.get('content-length');
-    const key = `${ref}${DIR}blobs/${name(digest)}`;
     return Readable.from(
       readOn(
         res,
-        (from) => c.must((s) => s.get(key, from)),
-        size === null ? undefined : Number(size),
+        (at) => blobFrom(ref, digest, at),
+        size === null ? undefined : from + Number(size),
         idleMs,
+        from,
       ),
     );
   };
-  // The served manifests' blobs in the spool: the file, or undefined when
-  // it failed or the disk is short.
-  const spooled = new Map<
-    string,
-    { file: Promise<string | undefined>; start: () => void }
-  >();
-  const waiting: (() => void)[] = [];
+  // The served manifests' blobs going to the spool, by digest. One is
+  // prefetched at a time, and none while BuildKit waits on a blob's
+  // download, so the prefetch never slows what the build reads; a blob
+  // BuildKit asks for starts at once.
+  interface Spooled {
+    digest: string;
+    ref: string;
+    asked?: boolean;
+    started?: boolean;
+    ended?: boolean;
+    // The spool file once bytes go to it, its size and bytes so far, and
+    // whether they're all there; the file goes if its digest doesn't match.
+    path?: string;
+    size?: number;
+    written: number;
+    whole?: boolean;
+  }
+  const spooled = new Map<string, Spooled>();
+  const queued: Spooled[] = [];
   let prefetching = 0;
+  // Blob downloads BuildKit waits on.
+  let asking = 0;
+  // Bytes the spooled downloads have yet to write, which the disk's floor
+  // leaves room for.
+  let reserved = 0;
+  const wakes: (() => void)[] = [];
+  const wake = () => wakes.splice(0).forEach((w) => w());
+  const woken = () => new Promise<void>((ok) => wakes.push(ok));
   const next = () => {
-    while (prefetching < PREFETCHES && waiting.length) waiting.shift()!();
+    while (!prefetching && !asking && queued.length) run(queued.shift()!);
   };
-  async function fetchBlob(digest: string, ref: string) {
-    if (!(await c.room(0))) return undefined;
-    const res = await c.must((s) => s.get(`${ref}${DIR}blobs/${name(digest)}`));
-    if (!(await c.room(Number(res.headers.get('content-length') ?? 0)))) {
-      await res.body?.cancel();
-      return undefined;
+  const ask = async <T>(f: () => Promise<T>) => {
+    asking++;
+    try {
+      return await f();
+    } finally {
+      asking--;
+      wake();
+      next();
     }
+  };
+  async function fetchBlob(s: Spooled) {
+    const { digest } = s;
+    if (!(await c.room(reserved))) return;
+    const res = await blobFrom(s.ref, digest, 0);
+    const length = res.headers.get('content-length');
+    if (length !== null) s.size = Number(length);
+    let left = s.size ?? 0;
+    if (!(await c.room(reserved + left))) {
+      await res.body?.cancel();
+      return;
+    }
+    reserved += left;
     const file = c.newFile();
     const hash = createHash('sha256');
     try {
-      await pipeline(
-        body(ref, digest, res),
-        async function* (chunks: AsyncIterable<Buffer>) {
-          for await (const chunk of chunks) {
-            hash.update(chunk);
-            yield chunk;
-          }
-        },
-        createWriteStream(file),
-      );
+      const out = await open(file, 'w');
+      s.path = file;
+      wake();
+      try {
+        for await (const chunk of body(s.ref, digest, res)) {
+          while (!s.asked && asking) await woken();
+          hash.update(chunk);
+          await out.write(chunk);
+          s.written += chunk.length;
+          const n = Math.min(left, chunk.length);
+          left -= n;
+          reserved -= n;
+          wake();
+        }
+        s.whole = true;
+      } finally {
+        await out.close();
+      }
       if (`sha256:${hash.digest('hex')}` !== digest)
         throw new Error('digest mismatch');
-      return file;
     } catch (error) {
       await rm(file, { force: true });
       throw error;
+    } finally {
+      reserved -= left;
     }
+  }
+  function run(s: Spooled) {
+    if (s.started) return;
+    s.started = true;
+    if (s.asked) asking++;
+    else prefetching++;
+    void fetchBlob(s)
+      .catch((error: unknown) => {
+        c.stats.errors++;
+        c.warn('docker blob prefetch failed', s.digest, error);
+      })
+      .finally(() => {
+        s.ended = true;
+        if (s.asked) asking--;
+        else prefetching--;
+        wake();
+        next();
+      });
   }
   function prefetch(digest: string, ref: string) {
     if (spooled.has(digest)) return;
-    let go!: () => void;
-    let started = false;
-    const start = () => {
-      if (started) return;
-      started = true;
-      prefetching++;
-      go();
-    };
-    const file = new Promise<void>((ok) => (go = ok))
-      .then(() => fetchBlob(digest, ref))
-      .catch((error: unknown) => {
-        c.stats.errors++;
-        c.warn('docker blob prefetch failed', digest, error);
-        return undefined;
-      })
-      .finally(() => {
-        prefetching--;
-        next();
-      });
-    spooled.set(digest, { file, start });
-    waiting.push(start);
+    const s: Spooled = { digest, ref, written: 0 };
+    spooled.set(digest, s);
+    queued.push(s);
     next();
+  }
+  // A spooled blob BuildKit asks for: started at once, or no longer paused.
+  function askFor(s: Spooled) {
+    if (s.asked) return;
+    s.asked = true;
+    if (s.started && !s.ended) {
+      prefetching--;
+      asking++;
+      wake();
+    } else run(s);
+  }
+  // A spooled blob's bytes as they're written to its file, and on from the
+  // store if its fetch breaks off. BuildKit checks the digest.
+  async function* tail(s: Spooled, from: FileHandle) {
+    for (let at = 0; ;) {
+      if (at < s.written) {
+        const buf = Buffer.alloc(Math.min(s.written - at, 1 << 20));
+        const { bytesRead } = await from.read(buf, 0, buf.length, at);
+        at += bytesRead;
+        yield buf.subarray(0, bytesRead);
+      } else if (s.whole) return;
+      else if (s.ended) {
+        const res = await blobFrom(s.ref, s.digest, at);
+        return yield* body(s.ref, s.digest, res, at);
+      } else await woken();
+    }
   }
 
   c.last(async () => {
@@ -346,67 +423,78 @@ export function registry(c: Ctx, limits: Limits = {}): RequestListener {
         if (head || !mine.file) return res.end();
         return await pipeline(createReadStream(mine.file), res);
       }
-      // An export's check before its upload counts own's copy only, and
-      // not one written over RENEW_MS ago, which the export then writes
-      // again: the sweep's 7 days run from a blob's last use.
-      const key = `${DIR}blobs/${name(digest)}`;
-      const at = served.get(digest);
-      let found: Response | undefined;
-      let ref = at;
-      if (!head && at) {
-        const prefetched = spooled.get(digest);
-        prefetched?.start();
-        const file = await prefetched?.file;
-        if (file) {
-          const { size } = await stat(file);
-          c.stats.hits++;
-          c.stats.bytesRead += size;
-          res.writeHead(200, {
-            'docker-content-digest': digest,
-            'content-type': 'application/octet-stream',
-            'content-length': size,
-          });
-          return await pipeline(createReadStream(file), res);
+      // BuildKit waits on a GET's download, which pauses the prefetch.
+      const get = async () => {
+        // An export's check before its upload counts own's copy only, and
+        // not one written over RENEW_MS ago, which the export then writes
+        // again: the sweep's 7 days run from a blob's last use.
+        const key = `${DIR}blobs/${name(digest)}`;
+        const at = served.get(digest);
+        let found: Response | undefined;
+        let ref = at;
+        if (!head && at) {
+          const s = spooled.get(digest);
+          if (s) askFor(s);
+          while (s && !s.path && !s.ended) await woken();
+          // A failed one's file may be gone.
+          const from = s?.path
+            ? await open(s.path).catch(() => undefined)
+            : undefined;
+          if (s && from)
+            try {
+              const size = s.whole ? s.written : s.size;
+              c.stats.hits++;
+              c.stats.bytesRead += size ?? 0;
+              res.writeHead(200, {
+                'docker-content-digest': digest,
+                'content-type': 'application/octet-stream',
+                ...(size !== undefined && { 'content-length': size }),
+              });
+              return await pipeline(Readable.from(tail(s, from)), res);
+            } finally {
+              await from.close();
+            }
+          try {
+            found = await c.must((s) => s.get(`${at}${key}`));
+          } catch (error) {
+            c.stats.errors++;
+            c.warn('docker blob read failed', digest, error);
+            return end(res, 502);
+          }
+        } else {
+          const file = await c.ready();
+          const look = await c.lookup(lookupMs, (s) =>
+            find(s, refs(file, head), key),
+          );
+          found = look?.res;
+          ref = look?.ref;
         }
-        try {
-          found = await c.must((s) => s.get(`${at}${key}`));
-        } catch (error) {
-          c.stats.errors++;
-          c.warn('docker blob read failed', digest, error);
-          return end(res, 502);
+        const written = Date.parse(found?.headers.get('last-modified') ?? '');
+        if (head && found && Date.now() - written > RENEW_MS) {
+          await found.body?.cancel();
+          found = undefined;
         }
-      } else {
-        const file = await c.ready();
-        const look = await c.lookup(lookupMs, (s) =>
-          find(s, refs(file, head), key),
-        );
-        found = look?.res;
-        ref = look?.ref;
-      }
-      const written = Date.parse(found?.headers.get('last-modified') ?? '');
-      if (head && found && Date.now() - written > RENEW_MS) {
-        await found.body?.cancel();
-        found = undefined;
-      }
-      if (!found) {
-        c.stats.misses++;
-        return end(res, 404);
-      }
-      // Own has it: the export uploads it no more.
-      if (head && !blobs.has(digest)) blobs.set(digest, {});
-      c.stats.hits++;
-      const size = found.headers.get('content-length');
-      res.writeHead(200, {
-        'docker-content-digest': digest,
-        'content-type': 'application/octet-stream',
-        ...(size && { 'content-length': size }),
-      });
-      if (head) {
-        await found.body?.cancel();
-        return res.end();
-      }
-      c.stats.bytesRead += Number(size ?? 0);
-      return await pipeline(body(ref!, digest, found), res);
+        if (!found) {
+          c.stats.misses++;
+          return end(res, 404);
+        }
+        // Own has it: the export uploads it no more.
+        if (head && !blobs.has(digest)) blobs.set(digest, {});
+        c.stats.hits++;
+        const size = found.headers.get('content-length');
+        res.writeHead(200, {
+          'docker-content-digest': digest,
+          'content-type': 'application/octet-stream',
+          ...(size && { 'content-length': size }),
+        });
+        if (head) {
+          await found.body?.cancel();
+          return res.end();
+        }
+        c.stats.bytesRead += Number(size ?? 0);
+        return await pipeline(body(ref!, digest, found), res);
+      };
+      return head ? await get() : await ask(get);
     }
 
     if ((m = UPLOAD.exec(path))) {
