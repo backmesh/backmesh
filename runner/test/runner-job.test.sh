@@ -416,6 +416,8 @@ case_copies_the_cache_token_and_uploads_after_the_job() {
   local auto=$root/home/runner/.backmesh-auto
   check 'starts the automatic restorer with the runner' \
     'grep -qx "node $scratch/auto-cache.mjs restore $token/BACKMESH_CACHE $auto runner=" "$calls"'
+  check 'and the automatic caches'"'"' server' \
+    'grep -qx "node $scratch/auto-cache.mjs serve $token/BACKMESH_CACHE $auto runner=" "$calls"'
   check 'then the automatic save, after the plan'"'"'s upload' \
     '[[ $(grep -n "upload.mjs\|auto-cache.mjs save" "$calls" | cut -d: -f2-) == "node $work/_actions/o/r/v1/cache/dist/upload.mjs $work/_backmesh-cache/a/plan.json runner=bmabcde-04-x
 node $scratch/auto-cache.mjs save $token/BACKMESH_CACHE $auto $work runner=" ]]'
@@ -457,13 +459,15 @@ case_prints_the_restores_and_the_token_when_the_job_completes() {
   printf %s 1763800012345 >"$dir/ready"
   printf '%s\n' 'backmesh cache: auto restored node 22.23.5 (own)  40 MB in 1.2 s, at +13.6 s' \
     'backmesh cache: auto restored yarn (own)  812 MB in 9.1 s, at +23.4 s' >"$dir/lines"
+  echo 'backmesh cache: auto sccache 950 hits, 3 misses, 3 written (1 MB)' >"$dir/sccache"
   BACKMESH_AUTO_STATE=$dir bash "$scratch/hook.sh" >"$scratch/out" 2>&1
   status=$?
   check 'exits 0' '((status == 0))'
-  check 'prints when the token came, then every restore'"'"'s line' \
+  check 'prints when the token came, every restore'"'"'s line, then sccache'"'"'s' \
     '[[ $(cat "$scratch/out") == "backmesh cache: auto the cache token came at +12.3 s
 backmesh cache: auto restored node 22.23.5 (own)  40 MB in 1.2 s, at +13.6 s
-backmesh cache: auto restored yarn (own)  812 MB in 9.1 s, at +23.4 s" ]]'
+backmesh cache: auto restored yarn (own)  812 MB in 9.1 s, at +23.4 s
+backmesh cache: auto sccache 950 hits, 3 misses, 3 written (1 MB)" ]]'
 }
 
 case_counts_a_token_before_the_job_as_at_its_start() {

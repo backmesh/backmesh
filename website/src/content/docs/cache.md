@@ -53,7 +53,7 @@ own save at the end of the job, not in a `save` step followed by more steps.
 
 ## Automatic caches
 
-On backmesh's runners, every job also gets two caches without any workflow
+On backmesh's runners, every job also gets three caches without any workflow
 change:
 
 - **Tools.** The versions that `actions/setup-node`, `setup-python`,
@@ -70,6 +70,17 @@ change:
   the cache saved for the previous lockfile, and the install downloads only
   what's new. Yarn 1's cache keeps every version it ever fetched; its save
   holds only those the job's `yarn.lock` files name.
+- **Rust's compiles.** Cargo runs `rustc` through
+  [sccache](https://github.com/mozilla/sccache), which keeps each crate's
+  compiled output in the bucket. A build that compiles a crate the branch,
+  its pull request's base or the default branch already compiled with the
+  same source, flags and toolchain downloads it instead. A compile writes
+  without waiting: the runner uploads in the background and finishes after
+  the job. Complete runner shows the job's hits, misses and writes. Before
+  the job's cache token comes, a compile misses, and its write waits for the
+  token. A read that takes over 10 seconds misses, and after 5 failed reads
+  in a row the job reads no more, so a bucket that can't be reached only
+  makes the build compile as it would without the cache.
 
 The runner restores what the same job, or the same matrix leg, used in its
 last run. The job doesn't wait for it: the tools and the package managers'
@@ -89,11 +100,16 @@ lockfile is saved again only if the job's install wrote into it, or, for Yarn
 caches itself: an `actions/cache` or `backmesh/cache` step whose `path` names
 that manager's directory, or `actions/setup-node`'s `cache:`. A `cache:` set
 by an expression counts as not caching. A step like this added to a job takes
-effect from the job's next run.
+effect from the job's next run. Rust's compiles skip sccache, at once, in a
+job that sets its own `RUSTC_WRAPPER` (as `mozilla-actions/sccache-action`'s
+setup does), `CARGO_BUILD_RUSTC_WRAPPER` or a project `.cargo/config.toml`
+`rustc-wrapper`, or any `SCCACHE_` variable.
 
 **Turning it off.** Set `BACKMESH_AUTO_CACHE` to `false` in the workflow's or
 the job's `env:`. The runner reads it from the workflow file after the job, so
-that job saves nothing, and its next run restores nothing.
+that job saves nothing, and its next run restores nothing; Rust's compiles
+skip sccache from that run on. To turn off sccache alone, set
+`BACKMESH_AUTO_CACHE_SCCACHE` to `false`, in any `env:`, a step's included.
 
 ```yaml
 env:
@@ -119,9 +135,14 @@ the runners. `backmesh upgrade` creates the buckets for new regions, and
   `backmesh install --cache-cap <GB>`, which a re-run applies. Past the cap,
   the automatic caches go first, other branches' before the default
   branch's, then `backmesh/cache`'s, oldest first. A key that never changes is
-  saved again after its weekly miss.
+  saved again after its weekly miss. sccache's objects go 7 days after their
+  last use, as a hit on one a few days old writes it again, and past the
+  cap they go oldest first, with the automatic caches.
 
 ## Rust
+
+The automatic cache keeps Rust's compiles in the bucket without a change
+(above).
 
 `Swatinem/rust-cache` works on backmesh's runners without a change, but it
 keeps its cache in GitHub's cache, not in your bucket: it calls GitHub's cache
@@ -161,6 +182,10 @@ as `actions/cache` also requires, and GNU `cp` (coreutils) to save.
 - The automatic cache keeps only the default directories. A job that moves a
   package manager's cache, through `npm_config_cache`, `YARN_CACHE_FOLDER`,
   `XDG_CACHE_HOME` or `pnpm/action-setup`, gets no automatic cache for it.
+- sccache keeps Rust's compiles only, not C or C++'s. A read of the bucket
+  that takes over 10 seconds is a miss, and after 5 failed or stalled reads in
+  a row the job reads no more, but a bucket that's slow and still answers can
+  hold each compile up to 10 seconds.
 - A `container:` job gets no automatic cache. Neither does a job whose workflow
   file isn't in its checkout, or a checkout with its own `path:`.
 - A job defined in a reusable workflow from another repository gets no

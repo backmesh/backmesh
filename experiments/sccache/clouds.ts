@@ -1,5 +1,5 @@
-// The sccache spike's per-cloud check (README.md): pushes target/sccache.yml
-// and the proxy's bundle to a sccache/<nonce> branch of the test org's
+// The automatic sccache cache's per-cloud check (README.md): pushes
+// target/sccache.yml to a sccache/<nonce> branch of the test org's
 // repository, on LABEL, and reads the row its job writes to the results
 // branch. Run by e2e.yml's test-org leg, with `sccache`:
 //
@@ -13,7 +13,6 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   appendFile,
-  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -44,7 +43,7 @@ const git = async (...args: string[]) =>
   (await run('git', args, { cwd: work })).stdout.trim();
 
 await git('clone', '-q', '--depth=1', `git@github.com:${repo}.git`, '.');
-await git('config', 'user.name', 'backmesh sccache spike');
+await git('config', 'user.name', 'backmesh sccache check');
 await git('config', 'user.email', 'sccache@users.noreply.github.com');
 if (!(await git('ls-remote', 'origin', 'refs/heads/results'))) {
   await git('switch', '-q', '--orphan', 'results');
@@ -54,7 +53,6 @@ if (!(await git('ls-remote', 'origin', 'refs/heads/results'))) {
 // Only the target's files: the repository's own workflows don't run.
 await git('switch', '-q', '--orphan', 'sccache');
 await mkdir(join(work, '.github/workflows'), { recursive: true });
-await copyFile(join(here, 'dist/proxy.mjs'), join(work, 'proxy.mjs'));
 await writeFile(
   join(work, '.github/workflows/sccache.yml'),
   (await readFile(join(here, 'target/sccache.yml'), 'utf8'))
@@ -110,17 +108,11 @@ interface Stats {
 interface Row {
   conclusion: string;
   bucket: string;
-  seconds?: { cold?: number; warm?: number };
+  seconds?: { cold?: number; warm?: number; renewed?: boolean };
   cold: Stats | null;
   warm: Stats | null;
-  proxy: {
-    cloud: string;
-    puts: number;
-    hits: number;
-    bytesWritten: number;
-    errors: string[];
-    tokens: { id: string; ok: number }[];
-  } | null;
+  // The server's line (auto/serve.ts statsLine).
+  server: string;
 }
 let row: Row | undefined;
 try {
@@ -144,19 +136,17 @@ if (!row) {
 await mkdir(out, { recursive: true });
 await writeFile(join(out, 'result.json'), `${JSON.stringify(row, null, 2)}\n`);
 
-// Passes when the job did, wrote through the proxy without an error, read
-// its writes back in the warm build, and used a renewed token.
-const p = row.proxy;
-const renewed = (p?.tokens ?? []).filter((t) => t.ok > 0).length;
+// Passes when the job did, wrote through the server without an error, read
+// its writes back from the bucket in the warm build, on a renewed token.
 const failures = [
   row.conclusion !== 'success' && `the job ended ${row.conclusion}`,
   !row.cold?.writes && 'the cold build wrote nothing',
   (row.cold?.writeErrors || row.warm?.writeErrors) && 'sccache write errors',
   !row.warm?.hits && 'the warm build hit nothing',
-  p?.errors.length && `proxy errors: ${p.errors.slice(0, 3).join('; ')}`,
-  renewed < 2 && 'no request with a renewed token',
+  /errors|dropped/.test(row.server) && `the server: ${row.server}`,
+  !row.seconds?.renewed && 'no renewed token before the warm build',
 ].filter(Boolean);
-const summary = `sccache on \`${label}\` (${p?.cloud}, ${row.bucket}): cold ${row.seconds?.cold} s, ${row.cold?.writes} writes, ${p?.bytesWritten} bytes; warm ${row.seconds?.warm} s, ${row.warm?.hits} hits, ${row.warm?.misses} misses; ${renewed} tokens used. ${failures.length ? `Failed: ${failures.join(', ')}.` : 'Passed.'}\n`;
+const summary = `sccache on \`${label}\` (${row.bucket}): cold ${row.seconds?.cold} s, ${row.cold?.writes} writes; warm ${row.seconds?.warm} s, ${row.warm?.hits} hits, ${row.warm?.misses} misses; ${row.server || 'no server line'}. ${failures.length ? `Failed: ${failures.join(', ')}.` : 'Passed.'}\n`;
 console.log(summary);
 if (process.env.GITHUB_STEP_SUMMARY) {
   await appendFile(process.env.GITHUB_STEP_SUMMARY, summary);
