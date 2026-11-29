@@ -32,12 +32,14 @@ setup() {
   # The real CLI: records its arguments, one call a line, each argument
   # followed by a |. `ps -q --no-trunc` lists running or (with -a or -n) all
   # containers, -n taking the newest; `inspect` resolves as Docker does: an
-  # ID, then a name, then a unique prefix. Anything else exits $STATUS.
+  # ID, then a name, then a unique prefix; `buildx inspect`, the current
+  # builder's driver, $DRIVER or docker. Anything else exits $STATUS.
   cat >"$scratch/real" <<'EOF'
 #!/usr/bin/env bash
 printf '%s|' "$@" >>"$SCRATCH/calls"; echo >>"$SCRATCH/calls"
 while [[ ${1:-} == -* ]]; do shift 2; done
 args=" $* "
+if [[ $args == ' buildx inspect ' ]]; then printf 'Name: x\nDriver: %s\n' "${DRIVER:-docker}"; exit 0; fi
 if [[ $1 == inspect ]]; then
   arg=${*: -1}
   case $arg in
@@ -281,6 +283,12 @@ case_build_uses_the_cache_warm_or_cold() {
   check 'exports a cold build, with no import to miss' 'cached ""'
   STATUS=4 run build -t app .
   check 'keeps a failed build'"'"'s status, and reports no time' '((status == 4)) && (($(grep -c POST "$scratch/curls") == 2))'
+  run build --no-cache -t app .
+  check 'exports a --no-cache build, with no import, and reports no time' \
+    '[[ $last == buildx\|build\|--cache-to\|*\|--no-cache\|-t\|app\|.\| ]] && (($(grep -c POST "$scratch/curls") == 2))'
+  mkdir sub && printf 'FROM alpine\nCOPY . .\n' >sub/Dockerfile
+  run build sub -t app --build-arg A=1 --label=x
+  check 'finds the context among the options, and its Dockerfile' '[[ ! $last == buildx* ]]'
 }
 
 case_build_steps_aside() {
@@ -291,9 +299,12 @@ case_build_steps_aside() {
     # shellcheck disable=SC2086
     passes build $args
   done
-  for env in BUILDX_BUILDER=ci BACKMESH_AUTO_CACHE=false BACKMESH_AUTO_CACHE_DOCKER=false DOCKER_BUILDKIT=0 CACHE=off; do
+  for env in BUILDX_BUILDER=ci BACKMESH_AUTO_CACHE=false BACKMESH_AUTO_CACHE_DOCKER=false DOCKER_BUILDKIT=0 \
+    DOCKER_BUILDKIT=false CACHE=off DRIVER=docker-container; do
     (export "${env?}"; run build -t app .; passes build -t app .)
   done
+  run build -t app . other
+  passes build -t app . other
   echo 'overlay2 ' >"$scratch/state/docker-store"
   run build -t app .
   passes build -t app .
@@ -309,9 +320,20 @@ case_build_skips_a_whole_context_before_run() {
   run build -t app .
   passes build -t app .
   check 'asks the server nothing' '[[ ! -e $scratch/curls ]]'
-  echo .git >.dockerignore
+  for ignore in .git /.git '**/.git' .git/; do
+    echo "$ignore" >.dockerignore
+    run build -t app .
+    check "unless its .dockerignore leaves .git out: $ignore" 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|"'
+  done
+  rm .dockerignore
+  printf 'FROM alpine AS deps\nCOPY \\\n  . /src\nRUN true\n' >Dockerfile
   run build -t app .
-  check 'unless its .dockerignore leaves .git out' 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|"'
+  passes build -t app .
+  printf 'FROM alpine AS deps\nCOPY go.mod .\nRUN true\nFROM deps AS test\nCOPY . .\nRUN true\n' >Dockerfile
+  run build --target deps -t app .
+  check 'reads only the stages up to --target' '[[ $last == buildx* ]]'
+  run build -t app .
+  passes build -t app .
 }
 
 path=$PATH

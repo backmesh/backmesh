@@ -33,13 +33,14 @@ const tokenFile = (prefixes: ReadyFile['prefixes']): ReadyFile => ({
 });
 
 // A server on a free port over an in-memory bucket; `put` stands in for
-// the bucket's writes.
+// the bucket's writes. A read takes the token first, as the store's do.
 async function server(
   state: 'ready' | 'pending' = 'ready',
   prefixes: ReadyFile['prefixes'] = { own: OWN, default: DEF },
   put?: Store['put'],
   get?: Store['get'],
   list?: Store['list'],
+  lookupMs?: number,
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'bm-serve-'));
   dirs.push(dir);
@@ -58,8 +59,12 @@ async function server(
     token,
     dir,
     { sccache: 0, docker: 0 },
-    () => store,
+    (tokens) => ({
+      ...store,
+      get: async (key) => (await tokens(), store.get(key)),
+    }),
     2_000,
+    lookupMs,
   );
   let closed = false;
   const close = async () => {
@@ -70,7 +75,7 @@ async function server(
   closing.push(close);
   const url = (path: string) => `http://127.0.0.1:${s.ports.sccache}/${path}`;
   const docker = (path: string) => `http://127.0.0.1:${s.ports.docker}${path}`;
-  return { dir, ready, objects: bucket.objects, url, docker, close };
+  return { dir, token, ready, objects: bucket.objects, url, docker, close };
 }
 
 const settle = () => new Promise((ok) => setTimeout(ok, 50));
@@ -341,19 +346,126 @@ describe('the Docker registry', () => {
     expect(s.objects.get(`${OWN}docker/manifests/a1`)?.toString()).toBe(body);
   });
 
-  it('keeps back a manifest whose blob failed to upload', async () => {
+  it('keeps back a manifest whose blob failed to upload or is unknown', async () => {
     const bucket = new Map<string, string>();
     const s = await server('ready', undefined, async (key, body) => {
-      if (key.includes('/blobs/')) throw new Error(`PUT ${key}: 500 no`);
-      bucket.set(key, await body.text());
+      const text = await body.text();
+      if (text === 'failing') throw new Error(`PUT ${key}: 500 no`);
+      bucket.set(key, text);
     });
-    const layer = await pushBlob(s.docker, 'layer');
-    await fetch(s.docker('/v2/backmesh-cache/manifests/af'), {
+    const failing = await pushBlob(s.docker, 'failing');
+    const landed = await pushBlob(s.docker, 'landed');
+    const unknown = 'sha256:' + 'e'.repeat(64);
+    for (const [tag, d] of [
+      ['af', failing.digest],
+      ['c1', unknown],
+      ['d2', landed.digest],
+    ])
+      await fetch(s.docker(`/v2/backmesh-cache/manifests/${tag}`), {
+        method: 'PUT',
+        body: manifestOf(landed.digest, d!),
+      });
+    expect((await s.close())!.docker).toMatchObject({ errors: 1 });
+    const d2 = manifestOf(landed.digest, landed.digest);
+    expect([...bucket.keys()]).toEqual([
+      blobKey(OWN, landed.digest),
+      `${OWN}docker/manifests/d2`,
+      blobKey(
+        OWN,
+        `sha256:${createHash('sha256').update(d2).digest('hex')}`,
+      ).replace('/blobs/', '/manifests/'),
+    ]);
+  });
+
+  it('keeps back a manifest whose blob is still uploading at the end', async () => {
+    const bucket = new Map<string, string>();
+    const s = await server('ready', undefined, async (key, body) => {
+      const text = await body.text();
+      if (text === 'slow') return new Promise<void>(() => undefined);
+      bucket.set(key, text);
+    });
+    const slow = await pushBlob(s.docker, 'slow');
+    await fetch(s.docker('/v2/backmesh-cache/manifests/b0'), {
       method: 'PUT',
-      body: manifestOf(layer.digest),
+      body: manifestOf(slow.digest),
     });
-    expect((await s.close())!.docker).toMatchObject({ errors: 1, dropped: 1 });
+    await s.close();
     expect([...bucket.keys()]).toEqual([]);
+  });
+
+  it('streams a blob for longer than its lookup’s limit, which ends one stalled before its headers', async () => {
+    const chunks = ['a', 'b', 'c', 'd'];
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key) => {
+        if (key.includes('stall')) return new Promise<Response>(() => {});
+        if (!key.startsWith(OWN)) throw new Error(`GET ${key}: 404`);
+        return new Response(
+          new ReadableStream({
+            async pull(ctl) {
+              await new Promise((ok) => setTimeout(ok, 150));
+              const next = chunks.shift();
+              if (next) ctl.enqueue(new TextEncoder().encode(next));
+              else ctl.close();
+            },
+          }),
+        );
+      },
+      undefined,
+      200,
+    );
+    const started = Date.now();
+    const blob = await fetch(
+      s.docker(`/v2/backmesh-cache/blobs/sha256:${'a'.repeat(64)}`),
+    );
+    expect(await blob.text()).toBe('abcd');
+    expect(Date.now() - started).toBeGreaterThan(600);
+    const stalled = await fetch(s.docker('/backmesh/build/5a11'));
+    expect(await stalled.text()).toBe('cold');
+    await s.close();
+  });
+
+  it('reads a served manifest’s blobs past the break and without a token, and its manifest again by digest', async () => {
+    const a = 'sha256:' + 'a'.repeat(64);
+    const body = manifestOf(a);
+    const s = await server('ready', undefined, undefined, async (key) => {
+      if (key.includes('/sccache/')) throw new Error(`GET ${key}: 500 down`);
+      if (key === `${DEF}docker/manifests/a1`) return new Response(body);
+      if (key === blobKey(DEF, a)) return new Response('a');
+      throw new Error(`GET ${key}: 404`);
+    });
+    s.objects.set(blobKey(DEF, a), Buffer.from('a'));
+    expect(await (await fetch(s.docker('/backmesh/build/a1'))).text()).toBe(
+      'warm',
+    );
+    for (let i = 0; i < 5; i++) await fetch(s.url(`x/${i}`));
+    await rm(s.token);
+    const blob = s.docker(`/v2/backmesh-cache/blobs/${a}`);
+    expect(await (await fetch(blob)).text()).toBe('a');
+    const other = s.docker(`/v2/backmesh-cache/blobs/sha256:${'b'.repeat(64)}`);
+    expect((await fetch(other)).status).toBe(404);
+    const digest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
+    const again = await fetch(
+      s.docker(`/v2/backmesh-cache/manifests/${digest}`),
+    );
+    expect(await again.text()).toBe(body);
+    await s.close();
+  });
+
+  it('counts only a tag’s first build in a job towards its gate', async () => {
+    const s = await server();
+    for (const ms of [1000, 5000]) {
+      expect(await (await fetch(s.docker('/backmesh/build/5e'))).text()).toBe(
+        'cold',
+      );
+      await fetch(s.docker(`/backmesh/build/5e?ms=${ms}`), { method: 'POST' });
+    }
+    await s.close();
+    expect(
+      JSON.parse(s.objects.get(`${OWN}docker/gate/5e.json`)!.toString()),
+    ).toEqual({ cold: 1000 });
   });
 
   it('turns a tag off for 7 days when its warm build isn’t 20% faster than its cold one', async () => {

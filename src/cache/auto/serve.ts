@@ -38,6 +38,8 @@ const DRAIN_MS = 240_000;
 // that's slow but answers within it costs a compile up to this much on each
 // read, as only failed or stalled reads count towards the break.
 const READ_MS = 10_000;
+// How long `must` waits for a token file that isn't ready.
+const MUST_WAIT_MS = 30_000;
 // After this many reads in a row fail or stall, the job reads no more.
 const BREAK_AFTER = 5;
 // The disk the spool leaves free; a write that would take more is dropped.
@@ -78,10 +80,15 @@ export interface Ctx {
   // The token file while it's ready; `waitMs` waits that long for a pending
   // one.
   ready(waitMs?: number): Promise<ReadyFile | undefined>;
-  // `f` on a store whose requests end at `ms`: undefined when it fails or
-  // stalls, and at once after BREAK_AFTER of those in a row. `f` returns
-  // undefined for a missing object.
+  // `f` on a store whose requests end if `f` takes over `ms`, a body `f`
+  // returns unread left to stream: undefined when it fails or stalls, and at
+  // once after BREAK_AFTER of those in a row. `f` returns undefined for a
+  // missing object.
   lookup<T>(ms: number, f: (s: Store) => Promise<T>): Promise<T | undefined>;
+  // `f`, for a read the build fails without, past the break and with the
+  // store's own retries and limits, on the last ready token while the file
+  // isn't ready.
+  must<T>(f: (s: Store) => Promise<T>): Promise<T>;
   // A new spool file's path.
   newFile(): string;
   // The request's body in a new spool file, or appended to `file`, and the
@@ -235,7 +242,8 @@ interface Serving {
 }
 
 // `token` is the token file, `state` the restorer's directory. `storeOf`
-// opens a store whose requests a signal ends.
+// opens a store whose requests a signal ends; `lookupMs`, the registry's
+// lookups' limit, is the tests'.
 export async function serve(
   token: string,
   state: string,
@@ -243,10 +251,26 @@ export async function serve(
   storeOf = (tokens: () => Promise<ReadyFile>, signal?: AbortSignal): Store =>
     openStore(tokens, globalThis.fetch, signal),
   drainMs = DRAIN_MS,
+  lookupMs?: number,
 ): Promise<Serving> {
   const spoolDir = join(state, 'spool');
   await mkdir(spoolDir, { recursive: true });
-  const latest = () => read(token).catch(() => undefined);
+  // The last ready token file, for `must`.
+  let held: ReadyFile | undefined;
+  const latest = async () => {
+    const file = await read(token).catch(() => undefined);
+    if (file?.state === 'ready') held = file;
+    return file;
+  };
+  const readyWithin = async (waitMs: number) => {
+    const until = Date.now() + waitMs;
+    let file = await latest();
+    while (file?.state === 'pending' && Date.now() < until) {
+      await sleep(200);
+      file = await latest();
+    }
+    return file?.state === 'ready' ? file : undefined;
+  };
   const tokens = async () => {
     const file = await latest();
     if (file?.state !== 'ready') throw new Error('no cache token yet');
@@ -350,19 +374,13 @@ export async function serve(
     };
     return {
       stats,
-      async ready(waitMs = 0) {
-        const until = Date.now() + waitMs;
-        let file = await latest();
-        while (file?.state === 'pending' && Date.now() < until) {
-          await sleep(200);
-          file = await latest();
-        }
-        return file?.state === 'ready' ? file : undefined;
-      },
+      ready: (waitMs = 0) => readyWithin(waitMs),
       async lookup(ms, f) {
         if (broken >= BREAK_AFTER) return undefined;
+        const limit = new AbortController();
+        const timer = setTimeout(() => limit.abort(), ms);
         try {
-          const found = await f(storeOf(tokens, AbortSignal.timeout(ms)));
+          const found = await f(storeOf(tokens, limit.signal));
           broken = 0;
           return found;
         } catch (error) {
@@ -375,8 +393,18 @@ export async function serve(
             );
           else warn(`${kind} read failed`, '', error);
           return undefined;
+        } finally {
+          clearTimeout(timer);
         }
       },
+      must: (f) =>
+        f(
+          storeOf(async () => {
+            const file = (await readyWithin(MUST_WAIT_MS)) ?? held;
+            if (!file) throw new Error('no cache token');
+            return file;
+          }, drained.signal),
+        ),
       newFile,
       async spool(req, file = newFile()) {
         const f = await latest();
@@ -414,7 +442,7 @@ export async function serve(
   const ctxs = { sccache: ctxOf('sccache'), docker: ctxOf('docker') };
   const handlers = {
     sccache: webdav(ctxs.sccache),
-    docker: registry(ctxs.docker),
+    docker: registry(ctxs.docker, lookupMs),
   };
   const servers: Server[] = [];
   const bound = { ...ports };

@@ -115,10 +115,11 @@ effect from the job's next run. Rust's compiles skip sccache, at once, in a
 job that sets its own `RUSTC_WRAPPER` (as `mozilla-actions/sccache-action`'s
 setup does), `CARGO_BUILD_RUSTC_WRAPPER` or a project `.cargo/config.toml`
 `rustc-wrapper`, or any `SCCACHE_` variable. A Docker build runs as written
-when it names its own `--cache-from`, `--cache-to` or `--builder` (as
-`docker/build-push-action` does after `docker/setup-buildx-action`), with
-`BUILDX_BUILDER` set or `DOCKER_BUILDKIT=0`, or for more than one
-platform.
+when it names its own `--cache-from`, `--cache-to` or `--builder`, when the
+current builder isn't Docker's own (as after `docker/setup-buildx-action`,
+whose builder `docker/build-push-action` uses), with `BUILDX_BUILDER` set or
+`DOCKER_BUILDKIT=0`, or for more than one platform. A `--no-cache` build
+exports its layers and imports none.
 
 **Turning it off.** Set `BACKMESH_AUTO_CACHE` to `false` in the workflow's or
 the job's `env:`. The runner reads it from the workflow file after the job, so
