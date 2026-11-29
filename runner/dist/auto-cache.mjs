@@ -227,8 +227,9 @@ function openStore(tokens, fetch = globalThis.fetch, signal) {
       }
       return keys;
     },
-    async get(key) {
-      return (await send("GET", key)).res;
+    async get(key, from) {
+      let init = from ? { headers: { range: `bytes=${from}-` } } : {};
+      return (await send("GET", key, init)).res;
     },
     async put(key, body) {
       let headers = {
@@ -5443,13 +5444,13 @@ async function save(tokenPath, state, work, env = process.env) {
 }
 
 // src/cache/auto/serve.ts
-import { createWriteStream, openAsBlob as openAsBlob2 } from "node:fs";
+import { createWriteStream as createWriteStream2, openAsBlob as openAsBlob2 } from "node:fs";
 import {
   mkdir as mkdir4,
   readFile as readFile6,
   rename as rename2,
   rm as rm5,
-  stat as stat2,
+  stat as stat3,
   statfs,
   writeFile as writeFile6
 } from "node:fs/promises";
@@ -5462,15 +5463,87 @@ import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/cache/auto/registry.ts
 import { createHash as createHash4, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { rm as rm4, writeFile as writeFile5 } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { rm as rm4, stat as stat2, writeFile as writeFile5 } from "node:fs/promises";
 import { Readable as Readable2 } from "node:stream";
 import { pipeline as pipeline2 } from "node:stream/promises";
-var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
+var DIR = "docker/", MANIFEST_WAIT_MS = 30000, LOOKUP_MS = 20000, IDLE_MS = 60000, RESUMES = 3, PREFETCHES = 4, OFF_MS = 604800000, BLOB = /^\/v2\/(.+)\/blobs\/(sha256:[0-9a-f]{64})$/, UPLOAD = /^\/v2\/(.+)\/blobs\/uploads\/([^/]*)$/, MANIFEST = /^\/v2\/(.+)\/manifests\/([^/]+)$/, BUILD = /^\/backmesh\/build\/([0-9a-f]{1,64})$/, name = (ref) => ref.replace(":", "-"), sha3 = (b) => `sha256:${createHash4("sha256").update(b).digest("hex")}`, refs = (file, ownOnly = !1) => file ? [
   ...new Set((ownOnly ? [file.prefixes.own] : [file.prefixes.own, file.prefixes.base, file.prefixes.default]).filter((p) => !!p))
 ] : [];
-function registry2(c, lookupMs = LOOKUP_MS) {
-  let blobs = /* @__PURE__ */ new Map, served = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map;
+async function* readOn(first, again, size, idleMs) {
+  let res = first, got = 0;
+  for (let tries = 0;; ) {
+    let reader = res.body.getReader(), timer;
+    try {
+      for (;; ) {
+        let read = await Promise.race([
+          reader.read(),
+          new Promise((_, fail) => {
+            timer = setTimeout(() => fail(Error(`no data for ${idleMs} ms`)), idleMs);
+          })
+        ]);
+        if (clearTimeout(timer), read.done)
+          break;
+        got += read.value.length, tries = 0, yield read.value;
+      }
+      if (size === void 0 || got >= size)
+        return;
+      throw Error(`ended at ${got} of ${size} bytes`);
+    } catch (error) {
+      if (++tries > RESUMES)
+        throw error;
+    } finally {
+      clearTimeout(timer), reader.cancel().catch(() => {
+        return;
+      });
+    }
+    if (res = await again(got), got && res.status !== 206)
+      throw await res.body?.cancel(), Error(`read from ${got}: ${res.status}`);
+  }
+}
+function registry2(c, limits = {}) {
+  let { lookupMs = LOOKUP_MS, idleMs = IDLE_MS } = limits, blobs = /* @__PURE__ */ new Map, served = /* @__PURE__ */ new Map, manifests = /* @__PURE__ */ new Map, gates = /* @__PURE__ */ new Map, builds = /* @__PURE__ */ new Map, uploads = /* @__PURE__ */ new Map, body = (ref, digest, res) => {
+    let size = res.headers.get("content-length"), key = `${ref}${DIR}blobs/${name(digest)}`;
+    return Readable2.from(readOn(res, (from) => c.must((s) => s.get(key, from)), size === null ? void 0 : Number(size), idleMs));
+  }, spooled = /* @__PURE__ */ new Map, waiting = [], prefetching = 0, next = () => {
+    while (prefetching < PREFETCHES && waiting.length)
+      waiting.shift()();
+  };
+  async function fetchBlob(digest, ref) {
+    if (!await c.room(0))
+      return;
+    let res = await c.must((s) => s.get(`${ref}${DIR}blobs/${name(digest)}`));
+    if (!await c.room(Number(res.headers.get("content-length") ?? 0))) {
+      await res.body?.cancel();
+      return;
+    }
+    let file = c.newFile(), hash = createHash4("sha256");
+    try {
+      if (await pipeline2(body(ref, digest, res), async function* (chunks) {
+        for await (let chunk of chunks)
+          hash.update(chunk), yield chunk;
+      }, createWriteStream(file)), `sha256:${hash.digest("hex")}` !== digest)
+        throw Error("digest mismatch");
+      return file;
+    } catch (error) {
+      throw await rm4(file, { force: !0 }), error;
+    }
+  }
+  function prefetch(digest, ref) {
+    if (spooled.has(digest))
+      return;
+    let go, started = !1, start = () => {
+      if (started)
+        return;
+      started = !0, prefetching++, go();
+    }, file = new Promise((ok) => go = ok).then(() => fetchBlob(digest, ref)).catch((error) => {
+      c.stats.errors++, c.warn("docker blob prefetch failed", digest, error);
+      return;
+    }).finally(() => {
+      prefetching--, next();
+    });
+    spooled.set(digest, { file, start }), waiting.push(start), next();
+  }
   c.last(async () => {
     let own = (await c.ready())?.prefixes.own, landed = (d) => {
       let b = d && blobs.get(d);
@@ -5497,7 +5570,7 @@ function registry2(c, lookupMs = LOOKUP_MS) {
       if ([m.config, ...m.layers ?? []].filter((d) => !d || !listed.has(`${r}${DIR}blobs/${name(d.digest)}`)).length)
         continue;
       for (let d of [m.config, ...m.layers ?? []])
-        served.set(d.digest, r);
+        served.set(d.digest, r), prefetch(d.digest, r);
       let written = Date.parse(found.res.headers.get("last-modified") ?? "");
       if (r === file?.prefixes.own && Date.now() - written > RENEW_MS)
         manifests.set(ref, body);
@@ -5563,16 +5636,27 @@ function registry2(c, lookupMs = LOOKUP_MS) {
           return res.end();
         return await pipeline2(createReadStream(mine.file), res);
       }
-      let key = `${DIR}blobs/${name(digest)}`, at = served.get(digest), found;
-      if (!head && at)
+      let key = `${DIR}blobs/${name(digest)}`, at = served.get(digest), found, ref = at;
+      if (!head && at) {
+        let prefetched = spooled.get(digest);
+        prefetched?.start();
+        let file = await prefetched?.file;
+        if (file) {
+          let { size } = await stat2(file);
+          return c.stats.hits++, c.stats.bytesRead += size, res.writeHead(200, {
+            "docker-content-digest": digest,
+            "content-type": "application/octet-stream",
+            "content-length": size
+          }), await pipeline2(createReadStream(file), res);
+        }
         try {
           found = await c.must((s) => s.get(`${at}${key}`));
         } catch (error) {
           return c.stats.errors++, c.warn("docker blob read failed", digest, error), end(res, 502);
         }
-      else {
-        let file = await c.ready();
-        found = (await c.lookup(lookupMs, (s) => find(s, refs(file, head), key)))?.res;
+      } else {
+        let file = await c.ready(), look = await c.lookup(lookupMs, (s) => find(s, refs(file, head), key));
+        found = look?.res, ref = look?.ref;
       }
       let written = Date.parse(found?.headers.get("last-modified") ?? "");
       if (head && found && Date.now() - written > RENEW_MS)
@@ -5589,7 +5673,7 @@ function registry2(c, lookupMs = LOOKUP_MS) {
         ...size && { "content-length": size }
       }), head)
         return await found.body?.cancel(), res.end();
-      return c.stats.bytesRead += Number(size ?? 0), await pipeline2(Readable2.fromWeb(found.body), res);
+      return c.stats.bytesRead += Number(size ?? 0), await pipeline2(body(ref, digest, found), res);
     }
     if (m = UPLOAD.exec(path)) {
       let repo = m[1], id = m[2];
@@ -5747,8 +5831,8 @@ function webdav(c) {
     res.writeHead(405), res.end();
   };
 }
-async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => openStore(tokens, globalThis.fetch, signal), drainMs = DRAIN_MS, lookupMs) {
-  let spoolDir = join7(state, "spool");
+async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => openStore(tokens, globalThis.fetch, signal), drainMs = DRAIN_MS, limits = {}) {
+  let { freeMin = FREE_MIN } = limits, spoolDir = join7(state, "spool");
   await mkdir4(spoolDir, { recursive: !0 });
   let held, latest = async () => {
     let file = await read(token).catch(() => {
@@ -5813,7 +5897,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
       }), pump();
     }, roomFor = async (size) => {
       let { bavail, bsize } = await statfs(spoolDir);
-      return bavail * bsize - size >= FREE_MIN;
+      return bavail * bsize - size >= freeMin;
     };
     return {
       stats,
@@ -5842,6 +5926,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
         return file;
       }, drained.signal)),
       newFile,
+      room: roomFor,
       async spool(req, file = newFile()) {
         let f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
         if (!writable || !await roomFor(length)) {
@@ -5849,11 +5934,11 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           return;
         }
         try {
-          await pipeline3(req, createWriteStream(file, { flags: "a" }));
+          await pipeline3(req, createWriteStream2(file, { flags: "a" }));
         } catch (error) {
           throw await rm5(file, { force: !0 }), error;
         }
-        return { file, size: (await stat2(file)).size };
+        return { file, size: (await stat3(file)).size };
       },
       async renew(key, body) {
         if (!await roomFor(body.length))
@@ -5867,7 +5952,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     };
   }, ctxs = { sccache: ctxOf("sccache"), docker: ctxOf("docker") }, handlers = {
     sccache: webdav(ctxs.sccache),
-    docker: registry2(ctxs.docker, lookupMs)
+    docker: registry2(ctxs.docker, limits)
   }, servers = [], bound = { ...ports };
   for (let kind of ["sccache", "docker"]) {
     let c = ctxs[kind], server = createServer(async (req, res) => {
