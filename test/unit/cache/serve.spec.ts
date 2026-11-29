@@ -382,14 +382,17 @@ describe('the Docker registry', () => {
       });
     expect((await s.close())!.docker).toMatchObject({ errors: 1 });
     const d2 = manifestOf(landed.digest, landed.digest);
-    expect([...bucket.keys()]).toEqual([
-      blobKey(OWN, landed.digest),
-      `${OWN}docker/manifests/d2`,
-      blobKey(
-        OWN,
-        `sha256:${createHash('sha256').update(d2).digest('hex')}`,
-      ).replace('/blobs/', '/manifests/'),
-    ]);
+    // The manifests upload in either order.
+    expect([...bucket.keys()].sort()).toEqual(
+      [
+        blobKey(OWN, landed.digest),
+        `${OWN}docker/manifests/d2`,
+        blobKey(
+          OWN,
+          `sha256:${createHash('sha256').update(d2).digest('hex')}`,
+        ).replace('/blobs/', '/manifests/'),
+      ].sort(),
+    );
   });
 
   it('keeps back a manifest whose blob is still uploading at the end', async () => {
@@ -501,7 +504,10 @@ describe('the Docker registry', () => {
           froms.push(from);
           return new Response(data.slice(from), {
             status: 206,
-            headers: length,
+            headers: {
+              ...length,
+              'content-range': `bytes ${from}-${data.length - 1}/${data.length}`,
+            },
           });
         }
         // A serves half, then stalls; B half, then its connection breaks.
@@ -585,6 +591,142 @@ describe('the Docker registry', () => {
       await (await fetch(s.docker(`/v2/backmesh-cache/blobs/${da}`))).text(),
     ).toBe(a);
     expect(gets).toBe(1);
+    await s.close();
+  });
+
+  it('fails a resumed read that isn’t a 206 from where it stopped', async () => {
+    const data = 'x'.repeat(1_000);
+    const [p, q] = [`sha256:${'b'.repeat(64)}`, `sha256:${'c'.repeat(64)}`];
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key, from) => {
+        if (!key.startsWith(OWN)) throw new Error(`GET ${key}: 404`);
+        const headers = { 'content-length': String(data.length) };
+        if (!from)
+          return new Response(
+            new ReadableStream({
+              start: (ctl) => ctl.enqueue(new TextEncoder().encode('x')),
+            }),
+            { headers },
+          );
+        // P answers the range with the whole body, Q with a range from 0.
+        return key === blobKey(OWN, p)
+          ? new Response(data, { headers })
+          : new Response(data, {
+              status: 206,
+              headers: { 'content-range': `bytes 0-999/1000` },
+            });
+      },
+      undefined,
+      { idleMs: 100 },
+    );
+    for (const d of [p, q]) {
+      const res = await fetch(s.docker(`/v2/backmesh-cache/blobs/${d}`));
+      await expect(res.text()).rejects.toThrow();
+    }
+    await s.close();
+  });
+
+  it('gives a body up after 3 reads on in a row stall', async () => {
+    let gets = 0;
+    const s = await server(
+      'ready',
+      undefined,
+      undefined,
+      async (key, from) => {
+        if (!key.startsWith(OWN)) throw new Error(`GET ${key}: 404`);
+        gets++;
+        return new Response(
+          new ReadableStream({
+            start: (ctl) => {
+              if (!from) ctl.enqueue(new TextEncoder().encode('x'));
+            },
+          }),
+          from
+            ? { status: 206, headers: { 'content-range': `bytes 1-9/10` } }
+            : { headers: { 'content-length': '10' } },
+        );
+      },
+      undefined,
+      { idleMs: 50 },
+    );
+    const res = await fetch(
+      s.docker(`/v2/backmesh-cache/blobs/sha256:${'a'.repeat(64)}`),
+    );
+    await expect(res.text()).rejects.toThrow();
+    expect(gets).toBe(4);
+    await s.close();
+  });
+
+  it('drops a prefetched blob whose digest doesn’t match, and reads it from the store when asked', async () => {
+    const da = `sha256:${'a'.repeat(64)}`;
+    let gets = 0;
+    const s = await server('ready', undefined, undefined, async (key) => {
+      if (key === `${DEF}docker/manifests/f1`)
+        return new Response(manifestOf(da));
+      if (key === blobKey(DEF, da)) return (gets++, new Response('other'));
+      throw new Error(`GET ${key}: 404`);
+    });
+    s.objects.set(blobKey(DEF, da), Buffer.from('other'));
+    expect(await (await fetch(s.docker('/backmesh/build/f1'))).text()).toBe(
+      'warm',
+    );
+    await settle();
+    expect(await readdir(join(s.dir, 'spool'))).toEqual([]);
+    expect(
+      await (await fetch(s.docker(`/v2/backmesh-cache/blobs/${da}`))).text(),
+    ).toBe('other');
+    expect(gets).toBe(2);
+    expect((await s.close())!.docker).toMatchObject({ errors: 1 });
+  });
+
+  it('prefetches one blob at a time, and streams one asked for mid-prefetch as it’s written', async () => {
+    const sha = (d: string) =>
+      `sha256:${createHash('sha256').update(d).digest('hex')}`;
+    const [dx, dy] = [sha('aabb'), sha('y')];
+    let ctl!: ReadableStreamDefaultController;
+    const gets: string[] = [];
+    const s = await server('ready', undefined, undefined, async (key) => {
+      if (key === `${DEF}docker/manifests/a2`)
+        return new Response(manifestOf(dx, dy));
+      gets.push(key);
+      if (key === blobKey(DEF, dy)) return new Response('y');
+      if (key !== blobKey(DEF, dx)) throw new Error(`GET ${key}: 404`);
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            ctl = c;
+            c.enqueue(new TextEncoder().encode('aa'));
+          },
+        }),
+        { headers: { 'content-length': '4' } },
+      );
+    });
+    for (const d of [dx, dy]) s.objects.set(blobKey(DEF, d), Buffer.from('-'));
+    expect(await (await fetch(s.docker('/backmesh/build/a2'))).text()).toBe(
+      'warm',
+    );
+    await settle();
+    expect(gets.filter((k) => k.includes('/blobs/'))).toEqual([
+      blobKey(DEF, dx),
+    ]);
+    const res = await fetch(s.docker(`/v2/backmesh-cache/blobs/${dx}`));
+    const reader = res.body!.getReader();
+    const decode = (v?: Uint8Array) => new TextDecoder().decode(v);
+    expect(decode((await reader.read()).value)).toBe('aa');
+    ctl.enqueue(new TextEncoder().encode('bb'));
+    ctl.close();
+    let rest = '';
+    for (let r = await reader.read(); !r.done; r = await reader.read())
+      rest += decode(r.value);
+    expect(rest).toBe('bb');
+    await settle();
+    expect(gets.filter((k) => k.includes('/blobs/'))).toEqual([
+      blobKey(DEF, dx),
+      blobKey(DEF, dy),
+    ]);
     await s.close();
   });
 
