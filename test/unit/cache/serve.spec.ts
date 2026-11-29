@@ -166,12 +166,18 @@ describe('the sccache server on a failing store', () => {
       undefined,
       () => new Promise<Response>(() => undefined),
     );
+    // sccache reads it before it writes it.
     const check = s.url('.sccache_check');
-    await fetch(check, { method: 'PUT', body: 'ok' });
     const started = Date.now();
+    expect((await fetch(check)).status).toBe(404);
+    await fetch(check, { method: 'PUT', body: 'ok' });
     expect(await (await fetch(check)).text()).toBe('ok');
     expect(Date.now() - started).toBeLessThan(1_000);
-    await s.close();
+    expect((await s.close())!.sccache).toMatchObject({
+      hits: 0,
+      misses: 0,
+      writes: 0,
+    });
   });
 
   it('stops reading after 5 reads in a row fail, each a miss', async () => {
@@ -198,7 +204,11 @@ describe('the sccache server on a failing store', () => {
     expect(await (await fetch(s.url('x'))).text()).toBe('mine');
     const head = await fetch(s.url('y'), { method: 'HEAD' });
     expect([head.status, await head.text()]).toEqual([200, '']);
-    await s.close();
+    // A renewal isn't a write of the job's.
+    expect((await s.close())!.sccache).toMatchObject({
+      writes: 0,
+      bytesWritten: 0,
+    });
     expect([...s.objects.keys()]).toEqual([`${OWN}sccache/x`]);
     expect(s.objects.get(`${OWN}sccache/x`)?.toString()).toBe('mine');
   });

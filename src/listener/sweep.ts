@@ -236,7 +236,9 @@ export async function sweepBuckets(
           results.forEach((r, n) => {
             if (r.status === 'fulfilled') return void deleted++;
             failed++;
-            if (first(batch[n]!)) kept.push(batch[n]!.slice(0, -13));
+            // The entry's directory, its slash kept.
+            if (first(batch[n]!))
+              kept.push(batch[n]!.slice(0, 1 - '/manifest.json'.length));
           });
         }
       const bytes = objects.reduce((sum, o) => sum + o.size, 0);

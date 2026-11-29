@@ -182,7 +182,10 @@ as `actions/cache` also requires, and GNU `cp` (coreutils) to save.
 - The automatic cache keeps only the default directories. A job that moves a
   package manager's cache, through `npm_config_cache`, `YARN_CACHE_FOLDER`,
   `XDG_CACHE_HOME` or `pnpm/action-setup`, gets no automatic cache for it.
-- sccache keeps Rust's compiles only, not C or C++'s.
+- sccache keeps Rust's compiles only, not C or C++'s. A read of the bucket
+  that takes over 10 seconds is a miss, and after 5 failed or stalled reads in
+  a row the job reads no more, but a bucket that's slow and still answers can
+  hold each compile up to 10 seconds.
 - A `container:` job gets no automatic cache. Neither does a job whose workflow
   file isn't in its checkout, or a checkout with its own `path:`.
 - A job defined in a reusable workflow from another repository gets no
