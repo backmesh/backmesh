@@ -5481,8 +5481,6 @@ async function find(s, at, key) {
 function webdav(c) {
   let written = /* @__PURE__ */ new Map, checks = /* @__PURE__ */ new Map;
   async function get(path, head) {
-    if (checks.has(path))
-      return checks.get(path);
     let mine = written.get(path)?.file, data = mine && await readFile6(mine).catch(() => {
       return;
     });
@@ -5499,15 +5497,17 @@ function webdav(c) {
       if (head)
         return await found.res.body?.cancel(), Buffer.alloc(0);
       let body = Buffer.from(await found.res.arrayBuffer()), at = Date.parse(found.res.headers.get("last-modified") ?? "");
-      if (found.ref === own && Date.now() - at > RENEW_MS) {
-        let renew = c.newFile();
-        await writeFile5(renew, body), c.upload(key, renew, body.length);
-      }
+      if (found.ref === own && Date.now() - at > RENEW_MS)
+        await c.renew(key, body);
       return body;
     });
   }
   return async (req, res) => {
-    let path = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "").replace(/\.\./g, "");
+    let path = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "").replace(/\.\./g, ""), check = path.endsWith(".sccache_check");
+    if (check && (req.method === "GET" || req.method === "HEAD")) {
+      let data = checks.get(path);
+      return res.writeHead(data ? 200 : 404), res.end(req.method === "HEAD" ? void 0 : data);
+    }
     if (req.method === "GET" || req.method === "HEAD") {
       let data = await get(path, req.method === "HEAD");
       if (data) {
@@ -5520,7 +5520,7 @@ function webdav(c) {
       return c.stats.misses++, res.writeHead(404), res.end();
     }
     if (req.method === "PUT") {
-      if (path.endsWith(".sccache_check")) {
+      if (check) {
         let chunks = [];
         for await (let chunk of req)
           chunks.push(chunk);
@@ -5559,7 +5559,7 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
     if (file?.state !== "ready")
       throw Error("no cache token yet");
     return file;
-  }, queue = [], seq = 0, broken = 0, stopping = !1, drained = new AbortController, warn = (msg, path, error) => console.log(JSON.stringify({ msg, path, error: String(error).slice(0, 300) })), lines = /* @__PURE__ */ new Map, note = async (kind, s) => {
+  }, queue = [], seq = 0, newFile = () => join7(spoolDir, String(seq++)), broken = 0, stopping = !1, drained = new AbortController, warn = (msg, path, error) => console.log(JSON.stringify({ msg, path, error: String(error).slice(0, 300) })), lines = /* @__PURE__ */ new Map, note = async (kind, s) => {
     let line = statsLine(kind, s);
     if (lines.get(kind) === line)
       return;
@@ -5580,14 +5580,32 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
       });
   }
   let ctxs = { sccache: ((kind) => {
-    let stats = newStats(), send = async (key, file, size) => {
+    let stats = newStats(), send = async (key, file, size, count) => {
       let f = await latest();
       while (f?.state === "pending" && !stopping)
         await sleep3(200), f = await latest();
       let own = f?.state === "ready" ? f.prefixes.own : void 0;
       if (!own || drained.signal.aborted)
         return stats.dropped++, !1;
-      return await storeOf(tokens, drained.signal).put(`${own}${key}`, await openAsBlob2(file)), stats.writes++, stats.bytesWritten += size, !0;
+      if (await storeOf(tokens, drained.signal).put(`${own}${key}`, await openAsBlob2(file)), count)
+        stats.writes++, stats.bytesWritten += size;
+      return !0;
+    }, queueUpload = (key, file, size, count, done) => {
+      queue.push(async () => {
+        let ok = !1;
+        try {
+          ok = await send(key, file, size, count);
+        } catch (error) {
+          if (stats.errors++, count)
+            stats.dropped++;
+          warn(`${kind} upload failed`, key, error);
+        } finally {
+          done?.(ok), await rm4(file, { force: !0 }), note(kind, stats);
+        }
+      }), pump();
+    }, roomFor = async (size) => {
+      let { bavail, bsize } = await statfs(spoolDir);
+      return bavail * bsize - size >= FREE_MIN;
     };
     return {
       stats,
@@ -5611,10 +5629,10 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
           return;
         }
       },
-      newFile: () => join7(spoolDir, String(seq++)),
+      newFile,
       async spool(req) {
-        let file = join7(spoolDir, String(seq++)), f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), { bavail, bsize } = await statfs(spoolDir), length = Number(req.headers["content-length"] ?? 0);
-        if (!writable || bavail * bsize - length < FREE_MIN) {
+        let file = newFile(), f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
+        if (!writable || !await roomFor(length)) {
           req.resume(), await new Promise((r) => req.once("end", r).once("error", r)), await rm4(file, { force: !0 }), stats.dropped++;
           return;
         }
@@ -5625,18 +5643,13 @@ async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => 
         }
         return { file, size: (await stat2(file)).size };
       },
-      upload(key, file, size, done) {
-        queue.push(async () => {
-          let ok = !1;
-          try {
-            ok = await send(key, file, size);
-          } catch (error) {
-            stats.errors++, stats.dropped++, warn(`${kind} upload failed`, key, error);
-          } finally {
-            done?.(ok), await rm4(file, { force: !0 }), note(kind, stats);
-          }
-        }), pump();
+      async renew(key, body) {
+        if (!await roomFor(body.length))
+          return;
+        let file = newFile();
+        await writeFile5(file, body), queueUpload(key, file, body.length, !1);
       },
+      upload: (key, file, size, done) => queueUpload(key, file, size, !0, done),
       warn
     };
   })("sccache") }, handlers = { sccache: webdav(ctxs.sccache) }, servers = [], bound = { ...ports };
