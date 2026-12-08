@@ -102,13 +102,13 @@ jobs:
       contents: read # the release's CLI binary
       id-token: write # each cloud's OIDC sign-in
     env:
-      BACKMESH_VERSION: v0.7.2
+      BACKMESH_VERSION: v0.7.3
       # The release's checksums.txt line for backmesh-linux-x64.tar.gz; bump
       # both together. The install step refuses anything but a 64-character
       # digest.
-      BACKMESH_SHA256: 198477d7a4b09936bc627f1b7d88c16b29ed6184179b7d5f8190a6d4300e89e5
-      ANYCLOUD_VERSION: 0.1.84
-      ANYCLOUD_SHA256: 670c6f4c5e6b7706f7dd9661b5f77b85ca5657fd720d9c4d065fb7ecb6c231db
+      BACKMESH_SHA256: 6bedccacf85cdb2a4542a4ab7333161af73201b18149a70a19c2b1fc61d7e9e9
+      ANYCLOUD_VERSION: 0.1.86
+      ANYCLOUD_SHA256: f1b1976bab4836ef97ef67d038c34d7e951efeddfa3770ca4e2c13c94848e6c7
       # backmesh's GitHub App, whose sign-ins the control plane exchanges
       # (GITHUB_APP_ID, src/cli/worker.ts), as `backmesh upgrade` lists it.
       BACKMESH_APP_ID: '5622376'
