@@ -32,10 +32,9 @@ import type { JobMessage } from '../github/types.js';
 import { codeOf, type Route } from './routes.js';
 import type { RunnerJobs } from './runner-jobs.js';
 
-// Seconds from a job's JobAssigned, for a runner already waiting. A read
-// time the limits held back longer than LATE_MS, this or a submit's, is
-// skipped: its runner's job would have started by then, and a backlog of
-// late reads would hold back the timely ones.
+// Seconds from a job's JobAssigned, for a runner already waiting. One the
+// limits held back longer than LATE_MS is skipped: that runner's job would
+// have started by then.
 export const AFTER_S = [3, 8, 15];
 const LATE_MS = 5_000;
 // From each submit on the route: these ranks of the planner's boot estimate
@@ -43,6 +42,12 @@ const LATE_MS = 5_000;
 // seconds past the last, for a boot slower than most.
 export const BOOT_RANKS = [0.25, 0.5, 0.75, 0.9];
 export const PAST_BOOT_S = [10, 20, 40];
+// A submit's read time the limits hold back stays due this long, then is
+// dropped, so a burst past the cap can't build a backlog that holds back the
+// timely reads. Longer than LATE_MS: a cold runner's start is less certain,
+// and the late reads still catch starts (v0.7.4-rc.3's 5 s cut the token's
+// pooled p50 / p90 in a 50-run burst from 7.1 / 18.7 s to 8.7 / 23.9 s).
+const BOOT_LATE_MS = 15_000;
 // A job not started by then is left to JobStarted.
 const WATCH_MS = 30 * 60_000;
 // A run's due reads a little apart share one.
@@ -258,12 +263,11 @@ export class Starts {
     for (const { run } of early) if (!read(run)) break;
     // Then the submits', a different route first each poll. Each run read
     // spends one due time. A time the limits hold back, or that waits for a
-    // run reading or in its gap, stays due until LATE_MS late, as
-    // JobAssigned's do.
+    // run reading or in its gap, stays due until BOOT_LATE_MS late.
     const codes = [...this.boots.keys()];
     const first = this.turn++ % Math.max(1, codes.length);
     for (const code of [...codes.slice(first), ...codes.slice(0, first)]) {
-      const times = this.boots.get(code)!.filter((t) => t > now - LATE_MS);
+      const times = this.boots.get(code)!.filter((t) => t > now - BOOT_LATE_MS);
       const due = times.filter((t) => t <= now);
       const { ready, all } = due.length
         ? this.forBoots(code, due)
@@ -273,7 +277,7 @@ export class Starts {
       while (spent < n && read(ready[spent]!)) spent++;
       // Every run that could use a time was read: the rest are spent too.
       // Otherwise they wait for a run that's reading or in its gap, until
-      // LATE_MS.
+      // BOOT_LATE_MS.
       if (all && spent === n) spent = due.length;
       const left = times.slice(spent);
       if (left.length) this.boots.set(code, left);

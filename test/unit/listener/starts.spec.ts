@@ -197,7 +197,7 @@ describe('Starts', () => {
     expect([reads(1), reads(2)]).toEqual([7, 7]);
   });
 
-  it('drops submit times the cap holds back past 5 s, and rotates the route read first, so neither builds a backlog', async () => {
+  it('drops submit times the cap holds back past 15 s, and rotates the route read first, so neither builds a backlog', async () => {
     const other = { ...ROUTE, code: 'b8', label: 'other' };
     const s = starts(
       () => [queued()],
@@ -220,13 +220,15 @@ describe('Starts', () => {
     // Both routes get reads.
     expect(runs.some((r) => r <= 20)).toBe(true);
     expect(runs.some((r) => r > 20)).toBe(true);
-    // The 45 s times not read by 50 s are dropped, not read one a second
-    // on: nothing until the 55 s times.
-    const at50 = s.reads.length;
-    await s.until(54_000);
-    expect(s.reads).toHaveLength(at50);
-    await s.until(55_000);
-    expect(s.reads.length).toBeGreaterThan(at50);
+    // Each submit adds times at 45 (four), 55, 65 and 85 s. Those not read
+    // within 15 s are dropped, not read one a second on: nothing between the
+    // 65 s times' end and the 85 s ones.
+    await s.until(80_000);
+    const at80 = s.reads.length;
+    await s.until(84_000);
+    expect(s.reads).toHaveLength(at80);
+    await s.until(85_000);
+    expect(s.reads.length).toBeGreaterThan(at80);
   });
 
   it('keeps the submit times a run in its gap could use, until it can read', async () => {
@@ -350,8 +352,7 @@ describe('Starts', () => {
       seconds: 55,
     });
     const held = s.reads.length;
-    await s.until(74_000);
-    // The 25 and 50 s submit times passed in the hold, and are too late.
+    await s.until(59_000);
     expect(s.reads).toHaveLength(held);
 
     answer = () => {
@@ -360,17 +361,17 @@ describe('Starts', () => {
         response: { headers: { 'retry-after': '30' } },
       });
     };
-    await s.until(75_000);
+    // The 50 s submit time is 10 s late after the hold, and still read.
+    await s.until(61_000);
     expect(s.logs.at(-1)).toEqual({
       msg: 'job start reads paused',
       seconds: 30,
     });
-    // Held to 105 s: the 90 and 100 s times are too late by then; 110 s's
-    // is read.
+    // Held to 90 s: the 75 s time is too late by then; 90 s's is read.
     const refused = s.reads.length;
-    await s.until(109_000);
+    await s.until(89_000);
     expect(s.reads).toHaveLength(refused);
-    await s.until(110_000);
+    await s.until(90_000);
     expect(s.reads.length).toBeGreaterThan(refused);
   });
 
