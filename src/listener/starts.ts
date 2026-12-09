@@ -43,11 +43,12 @@ const LATE_MS = 5_000;
 export const BOOT_RANKS = [0.25, 0.5, 0.75, 0.9];
 export const PAST_BOOT_S = [10, 20, 40];
 // A submit's read time the limits hold back stays due this long, then is
-// dropped, so a burst past the cap can't build a backlog that holds back the
-// timely reads. Longer than LATE_MS: a cold runner's start is less certain,
-// and the late reads still catch starts (v0.7.4-rc.3's 5 s cut the token's
-// pooled p50 / p90 in a 50-run burst from 7.1 / 18.7 s to 8.7 / 23.9 s).
-const BOOT_LATE_MS = 15_000;
+// dropped, so a burst past the cap holds at most about a minute of reads
+// back rather than building an ever longer backlog. Longer than LATE_MS: when
+// many runs' runners start within seconds, reading the held times in turn is
+// what catches their starts (v0.7.4-rc.3's 5 s and rc.4's 15 s cut the
+// token's pooled p50 in a 50-run burst from rc.2's 7.1 s to 8.7 and 11.0 s).
+const BOOT_LATE_MS = 60_000;
 // A job not started by then is left to JobStarted.
 const WATCH_MS = 30 * 60_000;
 // A run's due reads a little apart share one.

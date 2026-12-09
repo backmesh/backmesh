@@ -197,7 +197,7 @@ describe('Starts', () => {
     expect([reads(1), reads(2)]).toEqual([7, 7]);
   });
 
-  it('drops submit times the cap holds back past 15 s, and rotates the route read first, so neither builds a backlog', async () => {
+  it('reads submit times the cap holds back for up to 60 s, then drops them, and rotates the route read first, so neither builds a backlog', async () => {
     const other = { ...ROUTE, code: 'b8', label: 'other' };
     const s = starts(
       () => [queued()],
@@ -220,15 +220,16 @@ describe('Starts', () => {
     // Both routes get reads.
     expect(runs.some((r) => r <= 20)).toBe(true);
     expect(runs.some((r) => r > 20)).toBe(true);
-    // Each submit adds times at 45 (four), 55, 65 and 85 s. Those not read
-    // within 15 s are dropped, not read one a second on: nothing between the
-    // 65 s times' end and the 85 s ones.
-    await s.until(80_000);
-    const at80 = s.reads.length;
-    await s.until(84_000);
-    expect(s.reads).toHaveLength(at80);
-    await s.until(85_000);
-    expect(s.reads.length).toBeGreaterThan(at80);
+    // Each submit adds times at 45 (four), 55, 65 and 85 s: 140 in all, more
+    // than the cap reads by 145 s. Held ones are read one a second for up to
+    // 60 s late, then dropped: nothing after the 85 s times' end.
+    await s.until(139_000);
+    const at139 = s.reads.length;
+    await s.until(145_000);
+    expect(s.reads.length).toBeGreaterThan(at139);
+    const at145 = s.reads.length;
+    await s.until(160_000);
+    expect(s.reads).toHaveLength(at145);
   });
 
   it('keeps the submit times a run in its gap could use, until it can read', async () => {
@@ -399,15 +400,17 @@ describe('Starts', () => {
     watch.submitted(ROUTE);
     for (; now <= 120_000; now += 1_000) await watch.poll();
     expect(calls).toHaveLength(1);
-    // Every time the hold held back is too late after it: nothing more.
+    // After the hold, one read for the submit's times still under 60 s late
+    // (70 s's on), refused again; past that hold every time is too late.
     for (; now <= 31 * 60_000; now += 10_000) await watch.poll();
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect(logs).toEqual([
+      { msg: 'job start reads paused', seconds: 120 },
       { msg: 'job start reads paused', seconds: 120 },
       {
         msg: 'job start reads',
         run: 'acme/app/7',
-        reads: 1,
+        reads: 2,
         unchanged: 0,
         fromList: 0,
       },
