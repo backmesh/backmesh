@@ -29,11 +29,13 @@ import type { WorkflowRun } from '../github/checks.js';
 import type { Log } from '../github/retry.js';
 import type { RunJobs } from '../github/runs.js';
 import type { JobMessage } from '../github/types.js';
-import type { Route } from './routes.js';
+import { codeOf, type Route } from './routes.js';
+import type { RunnerJobs } from './runner-jobs.js';
 
-// Seconds from a job's JobAssigned, for a runner already waiting; one the
-// limits held back longer than LATE_MS is skipped, as that runner's job
-// would have started by then.
+// Seconds from a job's JobAssigned, for a runner already waiting. A read
+// time the limits held back longer than LATE_MS, this or a submit's, is
+// skipped: its runner's job would have started by then, and a backlog of
+// late reads would hold back the timely ones.
 export const AFTER_S = [3, 8, 15];
 const LATE_MS = 5_000;
 // From each submit on the route: these ranks of the planner's boot estimate
@@ -100,6 +102,8 @@ export class Starts {
   private reading = 0;
   private filledAt: number;
   private heldUntil = -Infinity;
+  // Which route's submit times go first this poll.
+  private turn = 0;
   private reset = -Infinity;
 
   constructor(private readonly deps: StartsDeps) {
@@ -251,18 +255,22 @@ export class Starts {
       .filter(({ at }) => at <= now)
       .sort((a, b) => a.at - b.at);
     for (const { run } of early) if (!read(run)) break;
-    // Then the submits': a read time the limits hold back stays due; one no
-    // run needs is spent.
-    for (const [code, times] of this.boots) {
+    // Then the submits', a different route first each poll. Each run read
+    // spends one due time, and once every run that needs one is read, the
+    // rest are spent too. A time the limits hold back stays due, as JobAssigned's
+    // do, until LATE_MS late.
+    const codes = [...this.boots.keys()];
+    const first = this.turn++ % Math.max(1, codes.length);
+    for (const code of [...codes.slice(first), ...codes.slice(0, first)]) {
+      const times = this.boots.get(code)!.filter((t) => t > now - LATE_MS);
       const due = times.filter((t) => t <= now);
-      if (!due.length) continue;
-      const runs = this.forBoots(code, due);
-      if (!runs) continue;
+      const runs = due.length ? this.forBoots(code, due) : [];
       let spent = 0;
-      while (spent < runs.length && read(runs[spent]!)) spent++;
-      const held = spent < runs.length;
-      times.splice(0, held ? spent : due.length);
-      if (!times.length) this.boots.delete(code);
+      while (runs && spent < runs.length && read(runs[spent]!)) spent++;
+      if (runs && spent === runs.length) spent = due.length;
+      const left = times.slice(spent);
+      if (left.length) this.boots.set(code, left);
+      else this.boots.delete(code);
     }
     return Promise.all(reads).then(() => undefined);
   }
@@ -360,4 +368,22 @@ export class Starts {
       }
     }
   }
+}
+
+// `jobs` whose each submit that lands times `starts`' reads for the
+// runner's route, found by its name's code.
+export function timedSubmits(
+  jobs: RunnerJobs,
+  install: string,
+  routes: readonly Route[],
+  starts: Pick<Starts, 'submitted'>,
+): RunnerJobs {
+  return {
+    ...jobs,
+    submit: async (spec) => {
+      await jobs.submit(spec);
+      const route = routes.find((r) => r.code === codeOf(install, spec.id));
+      if (route) starts.submitted(route);
+    },
+  };
 }

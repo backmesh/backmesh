@@ -3,7 +3,11 @@ import { describe, expect, it } from 'vitest';
 import type { GateJob, RunJobs } from '../../../src/github/runs.js';
 import type { JobMessage } from '../../../src/github/types.js';
 import type { WorkflowRun } from '../../../src/github/checks.js';
-import { AFTER_S, Starts } from '../../../src/listener/starts.js';
+import { AFTER_S, Starts, timedSubmits } from '../../../src/listener/starts.js';
+import type {
+  RunnerJobs,
+  RunnerSpec,
+} from '../../../src/listener/runner-jobs.js';
 import type { Route } from '../../../src/listener/routes.js';
 import { retryingFetch } from '../../../src/github/retry.js';
 import { runJobs } from '../../../src/github/runs.js';
@@ -193,6 +197,38 @@ describe('Starts', () => {
     expect([reads(1), reads(2)]).toEqual([7, 7]);
   });
 
+  it('drops submit times the cap holds back past 5 s, and rotates the route read first, so neither builds a backlog', async () => {
+    const other = { ...ROUTE, code: 'b8', label: 'other' };
+    const s = starts(
+      () => [queued()],
+      () => 25_000,
+    );
+    for (let run = 1; run <= 40; run++)
+      s.watch.observe(
+        run <= 20 ? ROUTE : other,
+        assignedJob({ workflowRunId: run }),
+      );
+    await s.until(20_000);
+    // 10 submits a route: 40 read times each at 45 s, far past the cap.
+    for (let i = 0; i < 10; i++) {
+      s.watch.submitted(ROUTE);
+      s.watch.submitted(other);
+    }
+    const before = s.reads.length;
+    await s.until(50_000);
+    const runs = s.reads.slice(before).map((r) => r.run);
+    // Both routes get reads.
+    expect(runs.some((r) => r <= 20)).toBe(true);
+    expect(runs.some((r) => r > 20)).toBe(true);
+    // The 45 s times not read by 50 s are dropped, not read one a second
+    // on: nothing until the 55 s times.
+    const at50 = s.reads.length;
+    await s.until(54_000);
+    expect(s.reads).toHaveLength(at50);
+    await s.until(55_000);
+    expect(s.reads.length).toBeGreaterThan(at50);
+  });
+
   it('keeps a read time the cap holds back due, and spends it a second later', async () => {
     const s = starts(
       () => [queued()],
@@ -294,7 +330,8 @@ describe('Starts', () => {
       seconds: 55,
     });
     const held = s.reads.length;
-    await s.until(59_000);
+    await s.until(74_000);
+    // The 25 and 50 s submit times passed in the hold, and are too late.
     expect(s.reads).toHaveLength(held);
 
     answer = () => {
@@ -303,15 +340,17 @@ describe('Starts', () => {
         response: { headers: { 'retry-after': '30' } },
       });
     };
-    await s.until(61_000);
+    await s.until(75_000);
     expect(s.logs.at(-1)).toEqual({
       msg: 'job start reads paused',
       seconds: 30,
     });
+    // Held to 105 s: the 90 and 100 s times are too late by then; 110 s's
+    // is read.
     const refused = s.reads.length;
-    await s.until(89_000);
+    await s.until(109_000);
     expect(s.reads).toHaveLength(refused);
-    await s.until(90_000);
+    await s.until(110_000);
     expect(s.reads.length).toBeGreaterThan(refused);
   });
 
@@ -339,20 +378,57 @@ describe('Starts', () => {
     watch.submitted(ROUTE);
     for (; now <= 120_000; now += 1_000) await watch.poll();
     expect(calls).toHaveLength(1);
-    // After the hold, one read for the submit's times it held; JobAssigned's
-    // are too late by then.
+    // Every time the hold held back is too late after it: nothing more.
     for (; now <= 31 * 60_000; now += 10_000) await watch.poll();
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
     expect(logs).toEqual([
-      { msg: 'job start reads paused', seconds: 120 },
       { msg: 'job start reads paused', seconds: 120 },
       {
         msg: 'job start reads',
         run: 'acme/app/7',
-        reads: 2,
+        reads: 1,
         unchanged: 0,
         fromList: 0,
       },
     ]);
+  });
+});
+
+describe('timedSubmits', () => {
+  it("times reads for the route its runner's name names, once its submit lands", async () => {
+    const other = { ...ROUTE, code: 'b8', label: 'other' };
+    let fail = false;
+    const jobs = {
+      submit: async () => {
+        if (fail) throw new Error('502');
+      },
+    } as unknown as RunnerJobs;
+    const timed: string[] = [];
+    const wrapped = timedSubmits(jobs, 'abc12', [ROUTE, other], {
+      submitted: (route) => timed.push(route.code),
+    });
+    const spec = (id: string): RunnerSpec => ({
+      id,
+      cloud: 'aws',
+      regions: ['us-east-2'],
+      credentials: 'bm-aws',
+      vmTypes: ['m6a.xlarge'],
+      kvm: false,
+      vcpus: 4,
+      spot: true,
+      jitConfig: 'jit',
+    });
+    await wrapped.submit(spec('bmabc12-b8-00000001'));
+    await wrapped.submit(spec('bmabc12-a4-00000002'));
+    // Another install's runner, and a route this listener doesn't have.
+    await wrapped.submit(spec('bmzzz99-a4-00000003'));
+    await wrapped.submit(spec('bmabc12-c2-00000004'));
+    expect(timed).toEqual(['b8', 'a4']);
+    // A submit that throws times nothing.
+    fail = true;
+    await expect(wrapped.submit(spec('bmabc12-a4-00000005'))).rejects.toThrow(
+      '502',
+    );
+    expect(timed).toEqual(['b8', 'a4']);
   });
 });

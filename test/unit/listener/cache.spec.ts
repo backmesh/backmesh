@@ -417,6 +417,39 @@ describe('CacheTokens', () => {
     expect(t.mints).toHaveLength(3);
   });
 
+  it('drops a rejected shared mint, so the next runner to ask mints again', async () => {
+    const t = tokens();
+    t.setMint(() => {
+      throw new ORPCError('INTERNAL_SERVER_ERROR', { status: 502 });
+    });
+    const [a, b] = ['bmabc12-a4-00000001', 'bmabc12-a4-00000002'];
+    await t.cache.prepare(a);
+    await t.cache.prepare(b);
+    t.cache.started(route, started(a));
+    await t.settle();
+    expect(t.secrets.get(`_bm-cache-${a}`)!.file.state).toBe('pending');
+    t.setMint(() => ({
+      cloud: 'AWS',
+      region: 'us-east-2',
+      tokens: [
+        {
+          grants: [0, 1],
+          expiresAt: 900_000,
+          credentials: {
+            accessKeyId: 'a',
+            secretAccessKey: 's',
+            sessionToken: 't',
+          },
+        },
+      ],
+    }));
+    // Same run and region, within 2 minutes: a new mint, not the rejection.
+    t.cache.started(route, started(b));
+    await t.settle();
+    expect(t.mints).toHaveLength(2);
+    expect(t.secrets.get(`_bm-cache-${b}`)!.file.state).toBe('ready');
+  });
+
   it('mints apart for another repository, ref, region or a fork pull request', async () => {
     const fake = fakeApi();
     const facts: Record<number, RunFacts> = {
