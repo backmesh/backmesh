@@ -229,6 +229,26 @@ describe('Starts', () => {
     expect(s.reads.length).toBeGreaterThan(at50);
   });
 
+  it('keeps the submit times a run in its gap could use, until it can read', async () => {
+    const s = starts(
+      () => [queued()],
+      () => 14_000,
+    );
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 1 }));
+    s.watch.submitted(ROUTE);
+    await s.until(10_000);
+    s.watch.observe(ROUTE, assignedJob({ workflowRunId: 2 }));
+    // At 14 s, four times are due: run 1 reads one, and run 2, read at 13 s,
+    // is in its gap. It reads another of them at 15 s.
+    await s.until(15_000);
+    expect(
+      s.reads.filter((r) => r.at >= 14_000).map((r) => [r.at / 1000, r.run]),
+    ).toEqual([
+      [14, 1],
+      [15, 2],
+    ]);
+  });
+
   it('keeps a read time the cap holds back due, and spends it a second later', async () => {
     const s = starts(
       () => [queued()],

@@ -182,9 +182,12 @@ export class Starts {
   // time: those with a job assigned by the latest, each at least a gap after
   // its last read. Runs read within RECENT_MS go last, so a run whose job
   // never starts doesn't take every time; then the oldest job's run first,
-  // then the least recently read. Undefined while every such run is reading
-  // or within its gap, so the times wait for one.
-  private forBoots(code: string, due: number[]): Run[] | undefined {
+  // then the least recently read. `all`: whether every such run is ready,
+  // none reading or within its gap.
+  private forBoots(
+    code: string,
+    due: number[],
+  ): { ready: Run[]; all: boolean } {
     const oldest = (run: Run) =>
       Math.min(
         ...[...run.jobs.values()]
@@ -202,9 +205,7 @@ export class Starts {
         (a, b) =>
           recent(a) - recent(b) || oldest(a) - oldest(b) || a.last - b.last,
       );
-    return runs.length && !ready.length
-      ? undefined
-      : ready.slice(0, due.length);
+    return { ready, all: ready.length === runs.length };
   }
 
   // Ends a run's watch, logging its reads, once no job is left.
@@ -256,18 +257,24 @@ export class Starts {
       .sort((a, b) => a.at - b.at);
     for (const { run } of early) if (!read(run)) break;
     // Then the submits', a different route first each poll. Each run read
-    // spends one due time, and once every run that needs one is read, the
-    // rest are spent too. A time the limits hold back stays due, as JobAssigned's
-    // do, until LATE_MS late.
+    // spends one due time. A time the limits hold back, or that waits for a
+    // run reading or in its gap, stays due until LATE_MS late, as
+    // JobAssigned's do.
     const codes = [...this.boots.keys()];
     const first = this.turn++ % Math.max(1, codes.length);
     for (const code of [...codes.slice(first), ...codes.slice(0, first)]) {
       const times = this.boots.get(code)!.filter((t) => t > now - LATE_MS);
       const due = times.filter((t) => t <= now);
-      const runs = due.length ? this.forBoots(code, due) : [];
+      const { ready, all } = due.length
+        ? this.forBoots(code, due)
+        : { ready: [], all: true };
+      const n = Math.min(ready.length, due.length);
       let spent = 0;
-      while (runs && spent < runs.length && read(runs[spent]!)) spent++;
-      if (runs && spent === runs.length) spent = due.length;
+      while (spent < n && read(ready[spent]!)) spent++;
+      // Every run that could use a time was read: the rest are spent too.
+      // Otherwise they wait for a run that's reading or in its gap, until
+      // LATE_MS.
+      if (all && spent === n) spent = due.length;
       const left = times.slice(spent);
       if (left.length) this.boots.set(code, left);
       else this.boots.delete(code);
