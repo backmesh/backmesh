@@ -43,7 +43,7 @@ not jobs run:
 | GitHub-hosted `linux_4_core`                                                                                        | $0.012                                                                         | None; $18 included on Team, $300 on Enterprise Cloud                                                           | GitHub                |
 | [Actions Runner Controller](https://github.com/actions/actions-runner-controller) (ARC) on EKS                      | Your node prices                                                               | EKS charges $0.10 per cluster per hour, about $73 a month, plus the nodes that run ARC's controller            | You                   |
 | [terraform-aws-github-runner](https://github.com/github-aws-runners/terraform-aws-github-runner)                    | Your EC2 spot prices                                                           | Per-request Lambda, API Gateway and SQS charges, plus a NAT gateway if runners sit in private subnets          | You                   |
-| [RunsOn](https://runs-on.com/pricing/)                                                                              | $0.0012 spot, as listed on runs-on.com/pricing on 2026-11-26 (a 7-day average) | A €300 to €3,600 yearly license for commercial use, and a control plane RunsOn puts at "from about $7 a month" | You                   |
+| [RunsOn](https://runs-on.com/pricing/)                                                                              | $0.0012 spot, as listed on runs-on.com/pricing on 2026-11-26 (a 7-day average) | A $350 to $4,200 yearly license for commercial use, and a control plane RunsOn puts at "from about $7 a month" | You                   |
 | [WarpBuild BYOC](https://www.warpbuild.com/pricing)                                                                 | $0.002 WarpBuild fee plus your VM                                              | With static IPs, NAT gateways (one per AZ in its AWS quotas), $0.045 an hour each on AWS; without them, none   | You                   |
 | [backmesh](https://github.com/backmesh/backmesh)                                                                    | $0.0005 to $0.0019 spot ([cost](/cost/))                                       | A control plane VM and a listener VM per org: for one org about $86 on AWS, $74 on GCP, $111 on Azure          | You                   |
 | Managed services: [Namespace](https://namespace.so/pricing), [WarpBuild](https://www.warpbuild.com/pricing) managed | $0.008 for 4 vCPU and 16 GB                                                    | None                                                                                                           | The vendor            |
@@ -188,7 +188,7 @@ $0.1165 on GCP in us-central1, in backmesh's catalog on 2026-11-13
 ([cost](/cost/)).
 
 RunsOn runs on AWS. Its [pricing page](https://runs-on.com/pricing/) lists a
-free license for non-commercial use and €300 to €3,600 a year for commercial
+free license for non-commercial use and $350 to $4,200 a year for commercial
 use, by monthly job count. It puts its own control plane, a Fargate service
 plus an S3 cache bucket and data transfer, at "from about $7 a month", and its
 4-vCPU x64 spot figure at $0.0012 a minute.
