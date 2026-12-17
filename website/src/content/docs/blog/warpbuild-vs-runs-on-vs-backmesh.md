@@ -130,7 +130,7 @@ WarpBuild doesn't access or store build secrets.
 
 ### The vendor's fee
 
-| Tool           | Fee, read 2026-11-26                                                                                                                 | Source                                                                                                |
+| Tool           | Fee, read 2026-11-26 (RunsOn 2026-12-17)                                                                                             | Source                                                                                                |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
 | WarpBuild BYOC | $0.002 per runner minute, Linux on AWS, GCP and Azure, Windows on AWS and Azure; cache and snapshots free; no base fee               | [pricing](https://www.warpbuild.com/pricing), [cost model](https://www.warpbuild.com/byoc/cost-model) |
 | RunsOn         | Free non-commercial; Starter $350 a year under 50k launches a month, Growth $1,050 under 200k, Scale $2,100 under 500k, $4,200 above | [pricing](https://runs-on.com/pricing/)                                                               |
