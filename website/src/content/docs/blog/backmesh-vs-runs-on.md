@@ -2,7 +2,7 @@
 title: 'backmesh vs RunsOn: self-hosted GitHub Actions runners in your own cloud compared'
 description: backmesh and RunsOn both run each GitHub Actions job on a fresh spot VM in your own cloud account. A side-by-side on license, clouds, caching and how each works, with backmesh's measured start times.
 date: 2026-11-18
-lastUpdated: 2026-11-18
+lastUpdated: 2026-12-17
 authors: backmesh
 tags:
   - Comparisons
@@ -59,7 +59,7 @@ harness. We haven't benchmarked RunsOn.
 |                     | [backmesh](https://github.com/backmesh/backmesh)                                                                                                | [RunsOn](https://runs-on.com/)                                                                                                      |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | License             | Apache-2.0; the cache action MIT                                                                                                                | Server and agent commercial; the repo's CloudFormation assets MIT                                                                   |
-| Price               | Free for all use. Your cloud bills you; its always-on VMs are about $86 a month on AWS for one org ([cost](/cost/), [calculator](/calculator/)) | Free for non-commercial use; €300 to €3,600 a year for commercial use, and AWS bills you ([pricing](https://runs-on.com/pricing/))  |
+| Price               | Free for all use. Your cloud bills you; its always-on VMs are about $86 a month on AWS for one org ([cost](/cost/), [calculator](/calculator/)) | Free for non-commercial use; $350 to $4,200 a year for commercial use, and AWS bills you ([pricing](https://runs-on.com/pricing/))  |
 | Clouds              | AWS, GCP, Azure, several from one install                                                                                                       | AWS                                                                                                                                 |
 | Operating systems   | Linux x86-64 and arm64; NVIDIA T4 GPUs on AWS and Azure                                                                                         | Linux x64 and arm64, Windows, GPU                                                                                                   |
 | A fresh VM per job  | Yes                                                                                                                                             | Yes                                                                                                                                 |
@@ -69,7 +69,7 @@ harness. We haven't benchmarked RunsOn.
 | Spot                | Default; fails over to other types and regions, reruns reclaimed jobs on demand                                                                 | Default, with on-demand fallback and a circuit breaker ([spot](https://runs-on.com/configuration/spot-instances/))                  |
 | Isolation           | Runners have no cloud identity; each job gets a 15-minute cache token for its own repository ([security](/security/))                           | No inbound rules; per-repository cache isolation is opt-in ([security](https://runs-on.com/docs/control-plane/security/))           |
 | Install             | `backmesh install --org <org>` through your `aws`, `gcloud` or `az` CLI                                                                         | A CloudFormation or Terraform stack; it creates a private GitHub App ([install](https://runs-on.com/installation/flex/))            |
-| Public repositories | Not yet                                                                                                                                         | Supported, in a separate environment                                                                                                |
+| Public repositories | With `--public-repos` ([public repositories](/public-repos/))                                                                                   | Supported, in a separate environment                                                                                                |
 
 ## How each one works
 
