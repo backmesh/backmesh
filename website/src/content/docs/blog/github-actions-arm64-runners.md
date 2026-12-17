@@ -47,7 +47,7 @@ options. Every price is a list price with its source and date.
 | GitHub larger arm64 runner                              | GitHub's machines                  | $0.005 (`linux_2_core_arm`)          | Billed                                 |
 | backmesh `backmesh-ubuntu-2404-arm-2vcpu`               | Spot VMs in your AWS, GCP, Azure   | About $0.0007 on AWS spot, 8 GiB     | Own runs only; fork PRs use x86 labels |
 | [RunsOn](https://runs-on.com/runners/linux/)            | EC2 in your AWS account            | Your AWS bill, plus a yearly license | Free license for non-commercial use    |
-| [Blacksmith](https://www.blacksmith.sh/pricing)         | Blacksmith's bare-metal fleet      | $0.0025, 6 GB                        | Billed per minute                      |
+| [Blacksmith](https://www.blacksmith.sh/pricing)         | Blacksmith's bare-metal fleet      | $0.0025                              | Billed per minute                      |
 | [Ubicloud](https://www.ubicloud.com/docs/about/pricing) | Ubicloud's data centers in Germany | $0.00125, 6 GB                       | Billed per minute                      |
 
 GitHub's figures are from its
@@ -121,7 +121,7 @@ jobs:
             runner: backmesh-ubuntu-2404-arm-4vcpu
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
       # log in to your registry here
       - run: |
           docker build --tag ghcr.io/acme/app:${{ github.sha }}-${{ matrix.arch }} .
@@ -210,7 +210,7 @@ the [benchmarks](/benchmarks/).
 
 ## Spot capacity and on-demand fallback
 
-Spot Graviton is harder to get than spot x86 at small sizes. In three samples
+Spot Graviton is harder to get than spot x86 at 4 vCPUs. In three samples
 on 2026-11-23 and 2026-11-24, a spot `m8g.xlarge` launched in 42% of the zones
 tried, against 81% for `m8i.xlarge`. At 16 vCPUs the two were level:
 `m8g.4xlarge` launched in 75% of zones and `m8i.4xlarge` in 72%
@@ -240,7 +240,7 @@ aren't here either.
 | ------------------------------------ | ---------------- | -------- | ------------- |
 | `backmesh-ubuntu-2404-arm-2vcpu`     | `m8g.large`      | 0.0424   | 0.0898        |
 | `backmesh-ubuntu-2404-arm-4vcpu`     | `m8g.xlarge`     | 0.0534   | 0.1795        |
-| `backmesh-gcp-ubuntu-2404-arm-2vcpu` | `t2a-standard-2` | 0.0414   | 0.077         |
+| `backmesh-gcp-ubuntu-2404-arm-2vcpu` | `c4a-standard-2` | 0.0536   | 0.0898        |
 | `backmesh-gcp-ubuntu-2404-arm-4vcpu` | `c4a-standard-4` | 0.1071   | 0.1796        |
 
 Say a team runs 10,000 minutes a month of arm64 jobs in private repositories.
@@ -250,7 +250,8 @@ At 2 vCPUs:
 - GitHub `ubuntu-24.04-arm`: 10,000 × $0.005 = $50.
 - backmesh on AWS spot `m8g.large`: 10,000 × $0.0424 ÷ 60 = $7.07. On demand,
   $14.97.
-- backmesh on GCP spot `t2a-standard-2`: 10,000 × $0.0414 ÷ 60 = $6.90.
+- backmesh on GCP spot `c4a-standard-2`: 10,000 × $0.0536 ÷ 60 = $8.93, plus its
+  Hyperdisk.
 - Blacksmith at $0.0025 a minute: $25. Ubicloud at $0.00125: $12.50.
 
 At 4 vCPUs:
@@ -305,8 +306,8 @@ nonprofits, open-source projects, educators and personal projects
 
 Blacksmith runs jobs in Firecracker microVMs on its own fleet of bare-metal
 machines ([docs.blacksmith.sh](https://docs.blacksmith.sh/blacksmith-runners/overview)).
-Its arm64 labels go from `blacksmith-2vcpu-ubuntu-2404-arm` (2 vCPU, 6 GB) to
-`blacksmith-32vcpu-ubuntu-2404-arm` (32 vCPU, 96 GB). Its pricing page lists
+Its arm64 labels go from `blacksmith-2vcpu-ubuntu-2404-arm` (2 vCPU) to
+`blacksmith-32vcpu-ubuntu-2404-arm` (32 vCPU). Its pricing page lists
 Ubuntu ARM at $0.0025 a minute for 2 vCPUs, $0.005 for 4, $0.01 for 8, $0.02
 for 16 and $0.04 for 32, and 3,000 free minutes a month
 ([pricing](https://www.blacksmith.sh/pricing)).
