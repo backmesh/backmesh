@@ -272,6 +272,7 @@ const jsonLd = {
         <a href="#pricing">Pricing</a>
         <a href="#faq">FAQ</a>
         <a href="/install/">Docs</a>
+        <a href="/blog/">Blog</a>
         <a
           id="github"
           href="https://github.com/backmesh/backmesh"
@@ -793,8 +794,10 @@ const jsonLd = {
       gap: 8px;
       font-size: 13px;
     }
-    /* "Star" doesn't fit beside the links on a phone: the mark alone. */
+    /* "Star" doesn't fit beside the links on a phone: the mark alone. FAQ
+       and Blog drop too; the footer links Blog. */
     nav a[href='#faq'],
+    nav a[href='/blog/'],
     #github span {
       display: none;
     }

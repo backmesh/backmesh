@@ -45,12 +45,12 @@ export default defineConfig({
       customCss: ['./src/styles/fonts.css', './src/styles/starlight.css'],
       sidebar,
       // The blog at /blog/: post previews, dates and tags, in the docs'
-      // theme. No header link or RSS icon, so docs pages look as before.
+      // theme. A Blog link in the header on large viewports, no RSS icon.
       plugins: [
         starlightBlog({
           title: 'Blog',
           prefix: 'blog',
-          navigation: 'none',
+          navigation: 'header-end',
           rss: false,
           postCount: 10,
           recentPostCount: 10,
