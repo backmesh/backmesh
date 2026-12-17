@@ -2,7 +2,7 @@
 title: 'ARC vs terraform-aws-github-runner vs backmesh: open-source GitHub Actions runners compared'
 description: Three free, open-source ways to run autoscaling self-hosted GitHub Actions runners, compared on how they work, clouds, isolation and caching, with backmesh's measured start times.
 date: 2026-11-18
-lastUpdated: 2026-11-18
+lastUpdated: 2026-12-17
 authors: backmesh
 tags:
   - Comparisons
@@ -63,7 +63,7 @@ We haven't measured ARC or the Terraform module.
 | Cache                  | A bucket per runner region; `setup-*` tools and npm, Yarn and pnpm downloads cached with no workflow change ([cache](/cache/))      | GitHub's, unless you add one                                                                                                                                            | GitHub's, unless you add one                                                                                     |
 | Spot                   | Default; fails over to other types and regions, reruns reclaimed jobs on demand                                                     | Through spot node pools you set up                                                                                                                                      | Default, with optional on-demand failover                                                                        |
 | Operating systems      | Linux x86-64 and arm64                                                                                                              | Mostly Linux containers                                                                                                                                                 | Linux and Windows, x64 and arm64                                                                                 |
-| Public repositories    | Not yet                                                                                                                             | Supported                                                                                                                                                               | Supported                                                                                                        |
+| Public repositories    | With `--public-repos` ([public repositories](/public-repos/))                                                                       | Supported                                                                                                                                                               | Supported                                                                                                        |
 | Upgrades               | `backmesh upgrade`                                                                                                                  | Helm chart and cluster upgrades                                                                                                                                         | Module bumps, Lambda zips, `terraform apply`                                                                     |
 
 ## How each one works
@@ -96,11 +96,12 @@ or a Terraform pipeline, if you want a runner disk set up for image pulls and pa
 without tuning it yourself,
 if coding agents push often and `backmesh cue` would start runners first, or
 if you're on GCP or Azure or want one install across several clouds. It's
-the newest of the three, and supports only Linux jobs, x86-64 and arm64, in private
-repositories.
+the newest of the three, and supports only Linux jobs, x86-64 and
+[arm64](/labels/#arm64), in private repositories unless you turn on
+[public repositories](/public-repos/).
 
 Pick ARC if you already run Kubernetes. Pick terraform-aws-github-runner if
-you're on AWS only and need Windows or arm64 runners. For paid tools that
+you're on AWS only and need Windows runners. For paid tools that
 also run in your account, see [backmesh vs RunsOn](/blog/backmesh-vs-runs-on/).
 
 ## Questions
