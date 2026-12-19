@@ -59,7 +59,6 @@ const templates = {
   sccache: await readFile(join(here, 'bench-sccache.yml'), 'utf8'),
   docker: await readFile(join(here, 'bench-docker.yml'), 'utf8'),
 };
-const proxy = join(here, '../../experiments/sccache/dist/proxy.mjs');
 const dockerCache = join(here, '../../experiments/docker-cache');
 
 const results: Results = {
@@ -135,7 +134,6 @@ function parseLog(log: string) {
   let region: string | null = null;
   let vm: string | null = null;
   const sccache: Record<string, number> = {};
-  let proxy: Record<string, unknown> | undefined;
   const docker: NonNullable<Job['docker']> = {};
   for (const line of log.split('\n')) {
     const text = line.replace(/^\S+Z /, '').trimEnd();
@@ -152,7 +150,6 @@ function parseLog(log: string) {
     if (text.startsWith('backmesh cache: auto ')) cache.push(text);
     const stat = /^sccache-stat (\S+) (\d+)$/.exec(text);
     if (stat) sccache[stat[1]!] = Number(stat[2]);
-    if (text.startsWith('sccache-proxy {')) proxy = JSON.parse(text.slice(14));
     const setup = /^docker-cache-setup (\d+) ms, ready (\w+)$/.exec(text);
     if (setup) docker.setupMs = Number(setup[1]);
     if (setup) docker.ready = setup[2] === 'yes';
@@ -173,7 +170,7 @@ function parseLog(log: string) {
     hits,
     dockerCached,
     docker,
-    ...(proxy && { sccache, proxy }),
+    ...(Object.keys(sccache).length && { sccache }),
   };
 }
 
@@ -215,8 +212,8 @@ async function collect(runId: number): Promise<Run> {
 
 type State = 'cold' | 'warm' | 'changed';
 // `<label>` runs bench.yml on the label, `<label>/cache` bench-cache.yml,
-// `<label>/sccache` and `<label>/rust` bench-sccache.yml with sccache on and
-// off, `<label>/docker-<off|on|container>` bench-docker.yml in that mode.
+// `<label>/sccache` and `<label>/rust` bench-sccache.yml with the automatic
+// sccache cache on and off, `<label>/docker-<off|on|container>` bench-docker.yml in that mode.
 async function arm(name: string) {
   const [label, kind = ''] = name.split('/') as [string, string?];
   const mode = /^docker-(off|on|container)$/.exec(kind)?.[1];
@@ -228,12 +225,8 @@ async function arm(name: string) {
     templates[mode ? 'docker' : rust ? 'sccache' : kind ? 'cache' : 'plain']
       .replaceAll('__LABEL__', label)
       .replaceAll('__MODE__', mode ?? '')
-      .replaceAll('__SCCACHE__', kind === 'sccache' ? 'on' : 'off'),
+      .replaceAll('__SCCACHE__', String(kind === 'sccache')),
   );
-  if (rust) {
-    await mkdir(join(dir, 'sccache'));
-    await writeFile(join(dir, 'sccache/proxy.mjs'), await readFile(proxy));
-  }
   if (mode) {
     await mkdir(join(dir, 'docker-cache/dist'), { recursive: true });
     for (const f of ['setup.sh', 'docker', 'dist/proxy.mjs'])

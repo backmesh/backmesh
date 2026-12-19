@@ -5442,6 +5442,255 @@ async function save(tokenPath, state, work, env = process.env) {
   }
 }
 
+// src/cache/auto/serve.ts
+import { createWriteStream, openAsBlob as openAsBlob2 } from "node:fs";
+import {
+  mkdir as mkdir4,
+  readFile as readFile6,
+  rename as rename2,
+  rm as rm4,
+  stat as stat2,
+  statfs,
+  writeFile as writeFile5
+} from "node:fs/promises";
+import {
+  createServer
+} from "node:http";
+import { join as join7 } from "node:path";
+import { pipeline as pipeline2 } from "node:stream/promises";
+import { setTimeout as sleep3 } from "node:timers/promises";
+var PORTS = { sccache: 4230 }, UPLOADS = 8, DRAIN_MS = 240000, READ_MS = 1e4, BREAK_AFTER = 5, FREE_MIN = 2000000000, RENEW_MS = 259200000, newStats = () => ({
+  hits: 0,
+  misses: 0,
+  bytesRead: 0,
+  writes: 0,
+  bytesWritten: 0,
+  dropped: 0,
+  errors: 0
+}), statsLine = (kind, s) => `backmesh cache: auto ${kind} ${s.hits} hits, ${s.misses} misses, ${s.writes} written (${(s.bytesWritten / 1e6).toFixed(0)} MB)` + (s.dropped ? `, ${s.dropped} dropped` : "") + (s.errors ? `, ${s.errors} errors` : ""), missing = (error) => /: 40[34]\b/.test(String(error));
+async function find(s, at, key) {
+  for (let ref of new Set(at))
+    try {
+      return { ref, res: await s.get(`${ref}${key}`) };
+    } catch (error) {
+      if (!missing(error))
+        throw error;
+    }
+  return;
+}
+function webdav(c) {
+  let written = /* @__PURE__ */ new Map, checks = /* @__PURE__ */ new Map;
+  async function get(path, head) {
+    let mine = written.get(path)?.file, data = mine && await readFile6(mine).catch(() => {
+      return;
+    });
+    if (data)
+      return data;
+    let file = await c.ready();
+    if (!file)
+      return;
+    let { own, base, default: dflt } = file.prefixes, key = `sccache/${path}`;
+    return c.lookup(READ_MS, async (s) => {
+      let found = await find(s, [own, base, dflt].filter(Boolean), key);
+      if (!found)
+        return;
+      if (head)
+        return await found.res.body?.cancel(), Buffer.alloc(0);
+      let body = Buffer.from(await found.res.arrayBuffer()), at = Date.parse(found.res.headers.get("last-modified") ?? "");
+      if (found.ref === own && Date.now() - at > RENEW_MS)
+        await c.renew(key, body);
+      return body;
+    });
+  }
+  return async (req, res) => {
+    let path = decodeURIComponent(new URL(req.url, "http://x").pathname).replace(/^\/+/, "").replace(/\.\./g, ""), check = path.endsWith(".sccache_check");
+    if (check && (req.method === "GET" || req.method === "HEAD")) {
+      let data = checks.get(path);
+      return res.writeHead(data ? 200 : 404), res.end(req.method === "HEAD" ? void 0 : data);
+    }
+    if (req.method === "GET" || req.method === "HEAD") {
+      let data = await get(path, req.method === "HEAD");
+      if (data) {
+        if (c.stats.hits++, c.stats.bytesRead += data.length, req.method === "HEAD")
+          res.writeHead(200);
+        else
+          res.writeHead(200, { "content-length": data.length });
+        return res.end(req.method === "HEAD" ? void 0 : data);
+      }
+      return c.stats.misses++, res.writeHead(404), res.end();
+    }
+    if (req.method === "PUT") {
+      if (check) {
+        let chunks = [];
+        for await (let chunk of req)
+          chunks.push(chunk);
+        checks.set(path, Buffer.concat(chunks));
+      } else {
+        let w = await c.spool(req).catch((error) => {
+          c.stats.errors++, c.stats.dropped++, c.warn("sccache write failed", path, error);
+          return;
+        });
+        if (w && written.get(path)?.file)
+          await rm4(w.file, { force: !0 });
+        else if (w)
+          written.set(path, w), c.upload(`sccache/${path}`, w.file, w.size, () => delete w.file);
+      }
+      return res.writeHead(201), res.end();
+    }
+    if (req.method === "MKCOL")
+      return res.writeHead(201), res.end();
+    if (req.method === "PROPFIND") {
+      let dir = !path || path.endsWith("/"), size = written.get(path)?.size;
+      if (!dir && size === void 0)
+        return res.writeHead(404), res.end();
+      let prop = dir ? "<D:resourcetype><D:collection/></D:resourcetype>" : `<D:resourcetype/><D:getcontentlength>${size}</D:getcontentlength>`;
+      return res.writeHead(207, { "content-type": "application/xml" }), res.end(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/${path}</D:href><D:propstat><D:prop>${prop}<D:getlastmodified>${(/* @__PURE__ */ new Date()).toUTCString()}</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`);
+    }
+    res.writeHead(405), res.end();
+  };
+}
+async function serve(token, state, ports = PORTS, storeOf = (tokens, signal) => openStore(tokens, globalThis.fetch, signal), drainMs = DRAIN_MS) {
+  let spoolDir = join7(state, "spool");
+  await mkdir4(spoolDir, { recursive: !0 });
+  let latest = () => read(token).catch(() => {
+    return;
+  }), tokens = async () => {
+    let file = await latest();
+    if (file?.state !== "ready")
+      throw Error("no cache token yet");
+    return file;
+  }, queue = [], seq = 0, newFile = () => join7(spoolDir, String(seq++)), broken = 0, stopping = !1, drained = new AbortController, warn = (msg, path, error) => console.log(JSON.stringify({ msg, path, error: String(error).slice(0, 300) })), lines = /* @__PURE__ */ new Map, note = async (kind, s) => {
+    let line = statsLine(kind, s);
+    if (lines.get(kind) === line)
+      return;
+    lines.set(kind, line);
+    let path = join7(state, kind);
+    await writeFile5(`${path}.new`, `${line}
+`).catch(() => {
+      return;
+    }), await rename2(`${path}.new`, path).catch(() => {
+      return;
+    });
+  }, active = 0, idle = [];
+  function pump() {
+    while (active < UPLOADS && queue.length)
+      active++, queue.shift()().finally(() => {
+        if (active--, pump(), !active && !queue.length)
+          idle.splice(0).forEach((f) => f());
+      });
+  }
+  let ctxs = { sccache: ((kind) => {
+    let stats = newStats(), send = async (key, file, size, count) => {
+      let f = await latest();
+      while (f?.state === "pending" && !stopping)
+        await sleep3(200), f = await latest();
+      let own = f?.state === "ready" ? f.prefixes.own : void 0;
+      if (!own || drained.signal.aborted)
+        return stats.dropped++, !1;
+      if (await storeOf(tokens, drained.signal).put(`${own}${key}`, await openAsBlob2(file)), count)
+        stats.writes++, stats.bytesWritten += size;
+      return !0;
+    }, queueUpload = (key, file, size, count, done) => {
+      queue.push(async () => {
+        let ok = !1;
+        try {
+          ok = await send(key, file, size, count);
+        } catch (error) {
+          if (stats.errors++, count)
+            stats.dropped++;
+          warn(`${kind} upload failed`, key, error);
+        } finally {
+          done?.(ok), await rm4(file, { force: !0 }), note(kind, stats);
+        }
+      }), pump();
+    }, roomFor = async (size) => {
+      let { bavail, bsize } = await statfs(spoolDir);
+      return bavail * bsize - size >= FREE_MIN;
+    };
+    return {
+      stats,
+      async ready(waitMs = 0) {
+        let until = Date.now() + waitMs, file = await latest();
+        while (file?.state === "pending" && Date.now() < until)
+          await sleep3(200), file = await latest();
+        return file?.state === "ready" ? file : void 0;
+      },
+      async lookup(ms, f) {
+        if (broken >= BREAK_AFTER)
+          return;
+        try {
+          let found = await f(storeOf(tokens, AbortSignal.timeout(ms)));
+          return broken = 0, found;
+        } catch (error) {
+          if (stats.errors++, ++broken === BREAK_AFTER)
+            warn(`${kind} reads stopped`, `${BREAK_AFTER} failed in a row`, error);
+          else
+            warn(`${kind} read failed`, "", error);
+          return;
+        }
+      },
+      newFile,
+      async spool(req) {
+        let file = newFile(), f = await latest(), writable = f?.state === "pending" || !!(f?.state === "ready" && f.prefixes.own), length = Number(req.headers["content-length"] ?? 0);
+        if (!writable || !await roomFor(length)) {
+          req.resume(), await new Promise((r) => req.once("end", r).once("error", r)), await rm4(file, { force: !0 }), stats.dropped++;
+          return;
+        }
+        try {
+          await pipeline2(req, createWriteStream(file));
+        } catch (error) {
+          throw await rm4(file, { force: !0 }), error;
+        }
+        return { file, size: (await stat2(file)).size };
+      },
+      async renew(key, body) {
+        if (!await roomFor(body.length))
+          return;
+        let file = newFile();
+        await writeFile5(file, body), queueUpload(key, file, body.length, !1);
+      },
+      upload: (key, file, size, done) => queueUpload(key, file, size, !0, done),
+      warn
+    };
+  })("sccache") }, handlers = { sccache: webdav(ctxs.sccache) }, servers = [], bound = { ...ports };
+  for (let kind of ["sccache"]) {
+    let c = ctxs[kind], server = createServer(async (req, res) => {
+      try {
+        await handlers[kind](req, res);
+      } catch (error) {
+        if (c.stats.errors++, req.method !== "GET" && req.method !== "HEAD")
+          c.stats.dropped++;
+        if (c.warn(`${kind} ${req.method} failed`, req.url ?? "", error), !res.headersSent)
+          res.writeHead(500);
+        res.end();
+      } finally {
+        note(kind, c.stats);
+      }
+    });
+    await new Promise((resolve, reject) => server.once("error", reject).listen(ports[kind], "127.0.0.1", resolve)), bound[kind] = server.address().port, servers.push(server);
+  }
+  return await writeFile5(join7(state, "serving"), `${process.pid}
+`), {
+    ports: bound,
+    async close() {
+      await rm4(join7(state, "serving"), { force: !0 }), stopping = !0;
+      for (let s of servers)
+        s.close();
+      let end = new AbortController, wait = (ms) => Promise.race([
+        new Promise((r) => active || queue.length ? idle.push(r) : r()),
+        sleep3(Math.max(ms, 0), void 0, { signal: end.signal }).catch(() => {
+          return;
+        })
+      ]);
+      await wait(drainMs), drained.abort(), await wait(1000), end.abort(), await rm4(spoolDir, { recursive: !0, force: !0 });
+      for (let kind of ["sccache"])
+        if (lines.has(kind))
+          await note(kind, ctxs[kind].stats);
+      return { sccache: ctxs.sccache.stats };
+    }
+  };
+}
+
 // src/cache/auto/main.ts
 var [command, token, state, work] = process.argv.slice(2);
 if (command === "restore" && token && state) {
@@ -5449,7 +5698,16 @@ if (command === "restore" && token && state) {
   process.once("SIGTERM", () => {
     stop.abort(), setTimeout(() => process.exit(143), 5000).unref();
   }), await restore(token, state, process.env, void 0, void 0, stop.signal);
+} else if (command === "serve" && token && state) {
+  let server = await serve(token, state);
+  process.once("SIGTERM", async () => {
+    let all = await server.close();
+    for (let [kind, s] of Object.entries(all))
+      if (s.hits || s.misses || s.writes || s.dropped || s.errors)
+        console.log(`backmesh-cache-auto ${kind} hits=${s.hits} misses=${s.misses} writes=${s.writes} bytes=${s.bytesWritten} dropped=${s.dropped} errors=${s.errors}`);
+    process.exit(0);
+  });
 } else if (command === "save" && token && state && work)
   await save(token, state, work);
 else
-  console.error("Usage: auto-cache.mjs restore|save <token> <state> [<work>]"), process.exitCode = 2;
+  console.error("Usage: auto-cache.mjs restore|serve|save <token> <state> [<work>]"), process.exitCode = 2;

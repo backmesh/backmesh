@@ -287,6 +287,26 @@ RUN . <(env | sed -n "s/^\([A-Z]*_SHA256\)_${TARGETARCH^^}=/\1=/p") \
     && rm /tmp/rustup-init \
     && rustup --version && cargo --version && rustc --version && cargo clippy --version && cargo fmt --version
 
+# sccache for the automatic caches' Rust compile cache: cargo's
+# rustc-wrapper in $CARGO_HOME/config.toml is rustc-wrapper.sh, which runs it
+# on the loopback server's storage while that serves. Out of PATH, so a job's
+# own `sccache` is its own. The checksums are the release's .sha256.
+ARG SCCACHE_VERSION=0.20.1
+ARG SCCACHE_SHA256_AMD64=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9
+ARG SCCACHE_SHA256_ARM64=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230
+COPY rustc-wrapper.sh /usr/local/libexec/backmesh/rustc-wrapper
+RUN . <(env | sed -n "s/^\([A-Z]*_SHA256\)_${TARGETARCH^^}=/\1=/p") \
+    && f="sccache-v${SCCACHE_VERSION}-$(uname -m)-unknown-linux-musl" \
+    && curl --fail --location --retry 5 --output /tmp/sccache.tar.gz \
+        "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${f}.tar.gz" \
+    && echo "${SCCACHE_SHA256}  /tmp/sccache.tar.gz" | sha256sum --check --strict \
+    && tar --extract --gzip --file /tmp/sccache.tar.gz --directory /usr/local/libexec/backmesh \
+        --strip-components 1 "${f}/sccache" \
+    && rm /tmp/sccache.tar.gz \
+    && printf '[build]\nrustc-wrapper = "/usr/local/libexec/backmesh/rustc-wrapper"\n' >"$CARGO_HOME/config.toml" \
+    && chown runner:runner "$CARGO_HOME/config.toml" \
+    && /usr/local/libexec/backmesh/sccache --version && cargo --version
+
 # The real CLI, behind the image's `docker` (docker.sh), which keeps the
 # runner's own container out of the job's `docker ps` and `docker kill`.
 COPY --from=cli /usr/local/bin/docker /usr/local/libexec/backmesh/
