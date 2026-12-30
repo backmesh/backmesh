@@ -1,8 +1,9 @@
 // The automatic caches' loopback server, started by runner-job with the
 // restorer, before the runner: one process over the job's cache token, with
 // sccache's WebDAV storage on 127.0.0.1:4230, for the image's rustc wrapper
-// (runner/rustc-wrapper.sh). A read looks under the own, then the base,
-// then the default ref; a write is answered at once, spooled to disk
+// (runner/rustc-wrapper.sh), and BuildKit's registry cache on :4231, for
+// the image's `docker` (registry.ts). A read looks under the own, then the
+// base, then the default ref; a write is answered at once, spooled to disk
 // and uploaded to own in the background, once the token is ready. Each
 // request reads the token file again. TERM stops it: it drains the uploads,
 // for up to DRAIN_MS, logs its counts and exits.
@@ -28,21 +29,24 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { ReadyFile } from '../format.js';
 import { openStore, read, type Store } from '../store.js';
+import { registry } from './registry.js';
 
-export const PORTS = { sccache: 4230 };
+export const PORTS = { sccache: 4230, docker: 4231 };
 const UPLOADS = 8;
 const DRAIN_MS = 240_000;
 // A read past this is a miss: a stalled one would hold rustc. A store
 // that's slow but answers within it costs a compile up to this much on each
 // read, as only failed or stalled reads count towards the break.
 const READ_MS = 10_000;
+// How long `must` waits for a token file that isn't ready.
+const MUST_WAIT_MS = 30_000;
 // After this many reads in a row fail or stall, the job reads no more.
 const BREAK_AFTER = 5;
 // The disk the spool leaves free; a write that would take more is dropped.
 const FREE_MIN = 2e9;
 // A hit on own's object older than this writes it again, so the sweep's
 // 7 days count from its last use.
-const RENEW_MS = 3 * 24 * 3_600_000;
+export const RENEW_MS = 3 * 24 * 3_600_000;
 
 export interface Stats {
   hits: number;
@@ -76,18 +80,26 @@ export interface Ctx {
   // The token file while it's ready; `waitMs` waits that long for a pending
   // one.
   ready(waitMs?: number): Promise<ReadyFile | undefined>;
-  // `f` on a store whose requests end at `ms`: undefined when it fails or
-  // stalls, and at once after BREAK_AFTER of those in a row. `f` returns
-  // undefined for a missing object.
+  // `f` on a store whose requests end if `f` takes over `ms`, a body `f`
+  // returns unread left to stream: undefined when it fails or stalls, and at
+  // once after BREAK_AFTER of those in a row. `f` returns undefined for a
+  // missing object.
   lookup<T>(ms: number, f: (s: Store) => Promise<T>): Promise<T | undefined>;
+  // `f`, for a read the build fails without, past the break and with the
+  // store's own retries and limits, on the last ready token while the file
+  // isn't ready.
+  must<T>(f: (s: Store) => Promise<T>): Promise<T>;
   // A new spool file's path.
   newFile(): string;
-  // The request's body in a new spool file, and its size; undefined, with
-  // the body read and dropped, when nothing can be written (an off token, a
-  // read-only ref) or the disk is short.
+  // The request's body in a new spool file, or appended to `file`, and the
+  // file's size; undefined, with the body read and dropped, when nothing
+  // can be written (an off token, a read-only ref) or the disk is short.
   spool(
     req: IncomingMessage,
+    file?: string,
   ): Promise<{ file: string; size: number } | undefined>;
+  // Whether the spool can take `size` bytes and leave the disk's floor free.
+  room(size: number): Promise<boolean>;
   // Writes `body` to `key` under own again, uncounted, if the disk has room.
   renew(key: string, body: Buffer): Promise<void>;
   // Queues `file` for `key` under own, and removes it once done.
@@ -97,6 +109,8 @@ export interface Ctx {
     size: number,
     done?: (ok: boolean) => void,
   ): void;
+  // Run once the uploads drain at the end, to queue what must land last.
+  last(f: () => Promise<void>): void;
   warn(msg: string, path: string, error: unknown): void;
 }
 
@@ -229,6 +243,13 @@ interface Serving {
   ports: Record<Kind, number>;
 }
 
+// The tests' limits: the registry's (registry.ts) and the disk's floor.
+export interface Limits {
+  lookupMs?: number;
+  idleMs?: number;
+  freeMin?: number;
+}
+
 // `token` is the token file, `state` the restorer's directory. `storeOf`
 // opens a store whose requests a signal ends.
 export async function serve(
@@ -238,16 +259,34 @@ export async function serve(
   storeOf = (tokens: () => Promise<ReadyFile>, signal?: AbortSignal): Store =>
     openStore(tokens, globalThis.fetch, signal),
   drainMs = DRAIN_MS,
+  limits: Limits = {},
 ): Promise<Serving> {
+  const { freeMin = FREE_MIN } = limits;
   const spoolDir = join(state, 'spool');
   await mkdir(spoolDir, { recursive: true });
-  const latest = () => read(token).catch(() => undefined);
+  // The last ready token file, for `must`.
+  let held: ReadyFile | undefined;
+  const latest = async () => {
+    const file = await read(token).catch(() => undefined);
+    if (file?.state === 'ready') held = file;
+    return file;
+  };
+  const readyWithin = async (waitMs: number) => {
+    const until = Date.now() + waitMs;
+    let file = await latest();
+    while (file?.state === 'pending' && Date.now() < until) {
+      await sleep(200);
+      file = await latest();
+    }
+    return file?.state === 'ready' ? file : undefined;
+  };
   const tokens = async () => {
     const file = await latest();
     if (file?.state !== 'ready') throw new Error('no cache token yet');
     return file;
   };
   const queue: (() => Promise<void>)[] = [];
+  const lasts: (() => Promise<void>)[] = [];
   let seq = 0;
   const newFile = () => join(spoolDir, String(seq++));
   // Reads failed or stalled in a row, across the kinds.
@@ -340,23 +379,17 @@ export async function serve(
     };
     const roomFor = async (size: number) => {
       const { bavail, bsize } = await statfs(spoolDir);
-      return bavail * bsize - size >= FREE_MIN;
+      return bavail * bsize - size >= freeMin;
     };
     return {
       stats,
-      async ready(waitMs = 0) {
-        const until = Date.now() + waitMs;
-        let file = await latest();
-        while (file?.state === 'pending' && Date.now() < until) {
-          await sleep(200);
-          file = await latest();
-        }
-        return file?.state === 'ready' ? file : undefined;
-      },
+      ready: (waitMs = 0) => readyWithin(waitMs),
       async lookup(ms, f) {
         if (broken >= BREAK_AFTER) return undefined;
+        const limit = new AbortController();
+        const timer = setTimeout(() => limit.abort(), ms);
         try {
-          const found = await f(storeOf(tokens, AbortSignal.timeout(ms)));
+          const found = await f(storeOf(tokens, limit.signal));
           broken = 0;
           return found;
         } catch (error) {
@@ -369,11 +402,21 @@ export async function serve(
             );
           else warn(`${kind} read failed`, '', error);
           return undefined;
+        } finally {
+          clearTimeout(timer);
         }
       },
+      must: (f) =>
+        f(
+          storeOf(async () => {
+            const file = (await readyWithin(MUST_WAIT_MS)) ?? held;
+            if (!file) throw new Error('no cache token');
+            return file;
+          }, drained.signal),
+        ),
       newFile,
-      async spool(req) {
-        const file = newFile();
+      room: roomFor,
+      async spool(req, file = newFile()) {
         const f = await latest();
         const writable =
           f?.state === 'pending' || !!(f?.state === 'ready' && f.prefixes.own);
@@ -386,7 +429,7 @@ export async function serve(
           return undefined;
         }
         try {
-          await pipeline(req, createWriteStream(file));
+          await pipeline(req, createWriteStream(file, { flags: 'a' }));
         } catch (error) {
           await rm(file, { force: true });
           throw error;
@@ -401,15 +444,19 @@ export async function serve(
       },
       upload: (key, file, size, done) =>
         queueUpload(key, file, size, true, done),
+      last: (f) => void lasts.push(f),
       warn,
     };
   };
 
-  const ctxs = { sccache: ctxOf('sccache') };
-  const handlers = { sccache: webdav(ctxs.sccache) };
+  const ctxs = { sccache: ctxOf('sccache'), docker: ctxOf('docker') };
+  const handlers = {
+    sccache: webdav(ctxs.sccache),
+    docker: registry(ctxs.docker, limits),
+  };
   const servers: Server[] = [];
   const bound = { ...ports };
-  for (const kind of ['sccache'] as const) {
+  for (const kind of ['sccache', 'docker'] as const) {
     const c = ctxs[kind];
     const server = createServer(async (req, res) => {
       try {
@@ -441,6 +488,7 @@ export async function serve(
       stopping = true;
       for (const s of servers) s.close();
       const end = new AbortController();
+      const deadline = Date.now() + drainMs;
       const wait = (ms: number) =>
         Promise.race([
           new Promise<void>((r) =>
@@ -450,15 +498,18 @@ export async function serve(
             () => undefined,
           ),
         ]);
-      // The uploads, within the drain; then a second for those it ends.
+      // The uploads, then what must land after them, within the drain; then
+      // a second for the uploads it ends.
       await wait(drainMs);
+      for (const f of lasts) await f();
+      await wait(deadline - Date.now());
       drained.abort();
       await wait(1_000);
       end.abort();
       await rm(spoolDir, { recursive: true, force: true });
-      for (const kind of ['sccache'] as const)
+      for (const kind of ['sccache', 'docker'] as const)
         if (lines.has(kind)) await note(kind, ctxs[kind].stats);
-      return { sccache: ctxs.sccache.stats };
+      return { sccache: ctxs.sccache.stats, docker: ctxs.docker.stats };
     },
   };
 }

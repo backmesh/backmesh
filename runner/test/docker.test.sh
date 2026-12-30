@@ -32,12 +32,18 @@ setup() {
   # The real CLI: records its arguments, one call a line, each argument
   # followed by a |. `ps -q --no-trunc` lists running or (with -a or -n) all
   # containers, -n taking the newest; `inspect` resolves as Docker does: an
-  # ID, then a name, then a unique prefix. Anything else exits $STATUS.
+  # ID, then a name, then a unique prefix; `buildx inspect`, the current
+  # builder's driver, $DRIVER or docker. Anything else exits $STATUS.
   cat >"$scratch/real" <<'EOF'
 #!/usr/bin/env bash
 printf '%s|' "$@" >>"$SCRATCH/calls"; echo >>"$SCRATCH/calls"
 while [[ ${1:-} == -* ]]; do shift 2; done
 args=" $* "
+if [[ $args == ' buildx inspect ' ]]; then
+  [[ -z ${INSPECT_FAILS:-} ]] || exit 1
+  printf 'Name: x\nDriver: %s\n' "${DRIVER:-docker}"; exit 0
+fi
+if [[ $args == ' info '* ]]; then [[ -z ${INFO_FAILS:-} ]] || exit 1; echo 'overlayfs io.containerd.snapshotter.v1 '; exit 0; fi
 if [[ $1 == inspect ]]; then
   arg=${*: -1}
   case $arg in
@@ -252,9 +258,103 @@ case_passes_everything_outside_a_container() {
   passes ps -q
 }
 
+# The automatic Docker layer cache: a build in the scratch context, with the
+# loopback server serving (this shell's pid) on the containerd image store,
+# and a curl that answers its build lookup with $CACHE and records its calls.
+cache_setup() {
+  mkdir -p "$scratch/ctx" "$scratch/state" "$scratch/bin"
+  printf 'FROM alpine\nCOPY requirements.txt .\nRUN pip install\nCOPY . .\n' >"$scratch/ctx/Dockerfile"
+  echo $$ >"$scratch/state/serving"
+  echo 'overlayfs io.containerd.snapshotter.v1 ' >"$scratch/state/docker-store"
+  printf '#!/usr/bin/env bash\necho "$*" >>"$SCRATCH/curls"; [[ $* == *POST* ]] || printf %%s "$CACHE"\n' >"$scratch/bin/curl"
+  chmod +x "$scratch/bin/curl"
+  export BACKMESH_AUTO_STATE=$scratch/state CACHE=warm PATH=$scratch/bin:$PATH
+  cd "$scratch/ctx" || exit 1
+}
+# The last call was a cached `build -t app .`, its import flags matching $1.
+cached() {
+  local to='--cache-to|type=registry,ref=127.0.0.1:4231/backmesh-cache:*,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true|-t|app|.|'
+  # shellcheck disable=SC2053 # a pattern
+  [[ $last == buildx\|build\|$1$to ]]
+}
+
+case_build_uses_the_cache_warm_or_cold() {
+  cache_setup
+  run build -t app .
+  check 'imports and exports a warm build' 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|" && ((status == 0))'
+  check 'and reports its time' 'grep -q "^-sf -m 5 -X POST http://127.0.0.1:4231/backmesh/build/[0-9a-f]\{32\}?ms=[0-9]*$" "$scratch/curls"'
+  CACHE=cold run buildx build -t app .
+  check 'exports a cold build, with no import to miss' 'cached ""'
+  STATUS=4 run build -t app .
+  check 'keeps a failed build'"'"'s status, and reports no time' '((status == 4)) && (($(grep -c POST "$scratch/curls") == 2))'
+  run build --no-cache -t app .
+  check 'exports a --no-cache build, with no import, and reports no time' \
+    '[[ $last == buildx\|build\|--cache-to\|*\|--no-cache\|-t\|app\|.\| ]] && (($(grep -c POST "$scratch/curls") == 2))'
+  mkdir sub && printf 'FROM alpine\nCOPY . .\n' >sub/Dockerfile
+  run build sub -t app --build-arg A=1 --label=x
+  check 'finds the context among the options, and its Dockerfile' '[[ ! $last == buildx* ]]'
+}
+
+case_build_steps_aside() {
+  cache_setup
+  for args in '--cache-from type=gha -t app .' '--builder ci -t app .' '--platform linux/amd64,linux/arm64 -t app .'; do
+    # shellcheck disable=SC2086 # one argument a word
+    run build $args
+    # shellcheck disable=SC2086
+    passes build $args
+  done
+  for env in BUILDX_BUILDER=ci BACKMESH_AUTO_CACHE=false BACKMESH_AUTO_CACHE_DOCKER=false DOCKER_BUILDKIT=0 \
+    DOCKER_BUILDKIT=false CACHE=off DRIVER=docker-container INSPECT_FAILS=1; do
+    (export "${env?}"; run build -t app .; passes build -t app .)
+  done
+  run build -t app . other
+  passes build -t app . other
+  echo 'overlay2 ' >"$scratch/state/docker-store"
+  run build -t app .
+  passes build -t app .
+  rm "$scratch/state/docker-store"
+  INFO_FAILS=1 run build -t app .
+  passes build -t app .
+  check 'and asks the daemon for its image store again next build' '[[ ! -e $scratch/state/docker-store ]]'
+  run build -t app .
+  check 'which it then keeps' 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|" && [[ -s $scratch/state/docker-store ]]'
+  # The server gone: no serving file, or one whose process died mid-job.
+  rm "$scratch/state/serving"
+  run build -t app .
+  passes build -t app .
+  sh -c 'echo $$' >"$scratch/state/serving"
+  run build -t app .
+  passes build -t app .
+}
+
+case_build_skips_a_whole_context_before_run() {
+  cache_setup
+  printf 'FROM golang AS b\nCOPY --from=x /a /a\nCOPY [".", "/src"]\nRUN go build\nFROM alpine\nRUN true\n' >Dockerfile
+  run build -t app .
+  passes build -t app .
+  check 'asks the server nothing' '[[ ! -e $scratch/curls ]]'
+  for ignore in .git /.git '**/.git' .git/; do
+    echo "$ignore" >.dockerignore
+    run build -t app .
+    check "unless its .dockerignore leaves .git out: $ignore" 'cached "--cache-from|type=registry,ref=127.0.0.1:4231/backmesh-cache:*|"'
+  done
+  rm .dockerignore
+  printf 'FROM alpine AS deps\nCOPY \\\n  . /src\nRUN true\n' >Dockerfile
+  run build -t app .
+  passes build -t app .
+  printf 'FROM alpine AS deps\nCOPY go.mod .\nRUN true\nFROM deps AS test\nCOPY . .\nRUN true\n' >Dockerfile
+  run build --target deps -t app .
+  check 'reads only the stages up to --target' '[[ $last == buildx* ]]'
+  run build -t app .
+  passes build -t app .
+}
+
+path=$PATH
 for current in $(declare -F | awk '$3 ~ /^case_/ { print $3 }'); do
   setup
   "$current"
+  # cache_setup's directory and environment.
+  cd "$here" && PATH=$path && unset BACKMESH_AUTO_STATE CACHE
   rm -rf "$scratch"
 done
 

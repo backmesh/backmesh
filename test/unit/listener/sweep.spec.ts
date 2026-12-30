@@ -286,6 +286,45 @@ describe('sweepBuckets', () => {
   });
 });
 
+describe('sweepBuckets, the Docker cache', () => {
+  it('deletes each object 7 days after its write, its manifests first', async () => {
+    const at = NOW - 8 * DAY;
+    const objects = [
+      { key: `${REF}docker/blobs/sha256-a`, size: 5, modified: at },
+      { key: `${REF}docker/manifests/t`, size: 1, modified: at },
+      { key: `${REF}docker/blobs/sha256-b`, size: 5, modified: NOW - DAY },
+    ];
+    const deleted: string[] = [];
+    const api = {
+      listBucketObjects: async () => ({
+        entries: objects.map((o) => ({
+          kind: 'object' as const,
+          key: o.key,
+          sizeBytes: o.size,
+          lastModifiedAt: o.modified,
+        })),
+        nextCursor: null,
+      }),
+      deleteBucketObject: async ({
+        query,
+      }: {
+        query: { remotePath: string };
+      }) => void deleted.push(query.remotePath),
+    };
+    await sweepBuckets(
+      api as unknown as Parameters<typeof sweepBuckets>[0],
+      [{ credentialName: 'c', bucket: 'b', region: 'r' }],
+      () => undefined,
+      10e9,
+      NOW,
+    );
+    expect(deleted).toEqual([
+      `${REF}docker/manifests/t`,
+      `${REF}docker/blobs/sha256-a`,
+    ]);
+  });
+});
+
 describe('sweepBuckets, a failed delete', () => {
   it('goes on to the rest, and keeps the pieces of an entry whose manifest stays', async () => {
     const objects = [
